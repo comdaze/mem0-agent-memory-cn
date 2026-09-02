@@ -74,7 +74,12 @@ Parameters:
   DBMinCapacity:
     Type: Number
     Default: 0.5
-    Description: Serverless v2 最小 ACU
+    MinValue: 0
+    MaxValue: 128
+    Description: >
+      Serverless v2 最小 ACU。传 0 = 空闲自动 auto-pause(需 15.10+ / 16.4+),
+      能省下最低门槛 (~$43/月), 但从 0 唤醒要 5-15 秒 (第一个请求会卡)。
+      C 端生产建议 0.5, POC/内部工具建议 0。
 
   DBMaxCapacity:
     Type: Number
