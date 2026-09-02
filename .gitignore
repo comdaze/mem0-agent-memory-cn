@@ -15,3 +15,10 @@ env/
 # Temp secrets used during validation (never commit)
 .tmp_dbpwd
 .tmp_*
+
+# 扫描/审计工具的本地缓存
+.protoshield/
+
+# 编辑器个人配置
+.vscode/
+.idea/
