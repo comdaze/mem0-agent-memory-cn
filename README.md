@@ -9,7 +9,7 @@
 - 一键部署: CloudFormation + 一个脚本, 本机不需要 Docker
 - 默认向量库 S3 Vectors (按用量计费, 无闲时成本), 可选 Aurora pgvector
 
-**实测** (cn-northwest-1, 2026-12-30): Bedrock `deepseek.v3-v1:0` 抽取 + `cohere.embed-multilingual-v3` 向量化 + S3 Vectors。中文对话写入后约 5 秒可检索, 用户之间互相看不到、删不掉。
+**实测** (cn-northwest-1, 2026-12-30): Bedrock `deepseek.v3-v1:0` 抽取 + `cohere.embed-multilingual-v3` 向量化 + S3 Vectors。中文对话写入后约 5 秒可检索, 用户之间互相看不到、删不掉。全链路 Keycloak JWT → AgentCore Runtime 上的 Strands Agent → 记忆服务也已跑通: 新会话里 Agent 记得用户的忌口和排班, 另一个用户看不到。
 
 ## 和 AgentCore Memory 对照
 
@@ -70,7 +70,8 @@ mem0-agent-memory-cn/
 ├── requirements.txt           # 本地开发 / Agent 示例的全部依赖
 ├── scripts/smoke_test.py      # 部署后冒烟测试 (连真实服务)
 ├── tests/                     # 单元测试 (不连 AWS)
-├── agents/ app.py examples/ validate.py   # 原始 Demo: Agent 与 mem0 同进程
+├── examples/agentcore_runtime/   # 示例: AgentCore Runtime 上的 Agent 接入记忆服务 (已实测)
+├── agents/ app.py examples/*.py validate.py   # 原始 Demo: Agent 与 mem0 同进程
 └── docs/
     ├── legacy-demo.md         # 原始 Demo 说明 (EC2 + Aurora)
     └── cost-comparison.md
@@ -178,6 +179,8 @@ jwt 模式用 IdP 的 JWKS 验签 (从 `{issuer}/.well-known/openid-configuratio
 Keycloak 配置: 给 Agent 用的 client 加一个 Audience mapper, 把 `memory-api` 写进 access token 的 `aud`; 或者用 `OIDC_ALLOWED_CLIENTS` 限定 `azp`。中国区没有 Cognito 用户池, Keycloak 部署见独立项目 `keycloak-aws-cn`。
 
 ## Agent 接入
+
+完整示例 (部署到 AgentCore Runtime、Keycloak 用户 token、端到端实测结果) 见 [examples/agentcore_runtime](examples/agentcore_runtime/README.md)。
 
 ```python
 from strands import Agent
