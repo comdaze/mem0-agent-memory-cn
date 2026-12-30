@@ -3,10 +3,11 @@
 #
 # 前置:
 #   1. AWS CLI v2 已配置好目标账号 (中国区), 本机有 python3 / curl
-#   2. SSM 里已有 SecureString: 数据库密码, 以及模型 key
+#   2. SSM 里已有 SecureString 模型 key (pgvector 模式还要数据库密码)
 #      - 默认境内模型: DeepSeek key (LLM_KEY_PARAM) + 通义 DashScope key (EMB_KEY_PARAM)
 #      - provider=bedrock: 海外区 Bedrock API key (BEDROCK_KEY_PARAM, 跨境调用)
-#   3. jwt 模式 (默认): Keycloak realm 的 issuer, 且 ECS 任务能访问它
+#   3. jwt / iam+jwt 模式: Keycloak realm 的 issuer, 且 ECS 任务能访问它
+#      iam / iam+jwt 模式: 调用方 (Agent 执行角色) 的 ARN, 填进 IAM_ALLOWED_PRINCIPALS
 #
 # 用法:
 #   ALLOWED_CIDR=1.2.3.4/32 \
@@ -24,13 +25,13 @@
 #   DESIRED_COUNT     API 任务数, 默认 1
 #   WORKER_COUNT      Worker 任务数, 默认 1
 #   MCP_ENABLED       默认 true (/mcp 提供 remember / recall / forget)
-#   LLM_PROVIDER      默认 deepseek (也可 qwen / zhipu / openai_compatible / bedrock)
-#   EMBEDDER_PROVIDER 默认 qwen (也可 zhipu / openai_compatible / bedrock)
+#   LLM_PROVIDER      默认 deepseek (也可 qwen / zhipu / siliconflow / openai_compatible / bedrock)
+#   EMBEDDER_PROVIDER 默认 qwen (也可 zhipu / siliconflow / openai_compatible / bedrock)
 #   AUTH_MODE         默认 jwt (也可 iam / iam+jwt / token)
 #   IAM_ALLOWED_PRINCIPALS  iam / iam+jwt 必填: 允许的角色 ARN, 逗号分隔, 支持 * 通配
 #   IAM_SERVER_ID     iam 模式的服务 ID, 默认栈名
 #   OIDC_ISSUER / OIDC_AUDIENCE / OIDC_ALLOWED_CLIENTS / OIDC_USER_CLAIM / OIDC_JWKS_URL
-#   VECTOR_STORE      默认 s3_vectors (也可 pgvector, 用 Infra 栈的 Aurora)
+#   VECTOR_STORE      默认 s3_vectors (也可 pgvector, 需 PG_HOST)
 #   EXTRA_PARAMS      追加给 cloudformation deploy 的 Key=Value 参数 (空格分隔)
 set -euo pipefail
 

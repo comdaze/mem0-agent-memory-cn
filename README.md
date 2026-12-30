@@ -4,12 +4,13 @@
 
 中国区 (宁夏 / 北京) 的 AgentCore 只有 Runtime、Identity、Gateway 等组件,没有 Memory。本项目把 mem0 包成一个独立的记忆服务,部署在 ECS Fargate 上,给 AgentCore Runtime (或任何地方) 的 Agent 提供长期记忆,并按用户隔离。
 
-- 境内模型可用: DeepSeek / 通义 / 智谱 / 自建 OpenAI 兼容模型; 也可跨境用 Bedrock (含 Bedrock 上的 DeepSeek)
-- 企业级用户隔离: 用户身份取自 Keycloak / OIDC 的 JWT, 不信任请求体和模型给的参数
-- 一键部署: CloudFormation + 一个脚本, 本机不需要 Docker
-- 默认向量库 S3 Vectors (按用量计费, 无闲时成本), 可选 Aurora pgvector
+- **模型自选**: DeepSeek / 通义 / 智谱 / 硅基流动 / 自建或 IDC 的 OpenAI 兼容接口, 自定义 Endpoint 和 key; 也可跨境用 Bedrock (含 Bedrock 上的 DeepSeek)
+- **企业级用户隔离**: 三种生产鉴权模式可选 —— `iam` (同 AgentCore Memory)、`jwt` (Keycloak / OIDC, 用户身份取自 token)、`iam+jwt` (两者都验); 从不信任请求体和模型给的身份
+- **自动读写**: Strands `MemoryHook` 每轮自动检索和写入; 另有 MCP 工具给"记住 / 忘掉"这类主动操作
+- **一键部署 / 清理**: CloudFormation + 脚本, 默认自建 VPC, 本机不需要 Docker
+- **低成本**: 默认向量库 S3 Vectors (按用量计费, 无闲时成本), 可选 Aurora pgvector
 
-**实测** (cn-northwest-1, 2026-12-30): Bedrock `deepseek.v3-v1:0` 抽取 + `cohere.embed-multilingual-v3` 向量化 + S3 Vectors。中文对话写入后约 5 秒可检索, 用户之间互相看不到、删不掉。全链路 Keycloak JWT → AgentCore Runtime 上的 Strands Agent → 记忆服务也已跑通: 新会话里 Agent 记得用户的忌口和排班, 另一个用户看不到。
+**实测** (cn-northwest-1, 2026-12-30): Bedrock `deepseek.v3-v1:0` 抽取 + `cohere.embed-multilingual-v3` 向量化 + S3 Vectors。中文对话写入后约 5 秒可检索, 用户之间互相看不到、删不掉。三种生产鉴权模式都跑通了全链路 "AgentCore Runtime (VPC 模式) 上的 Strands Agent → 记忆服务": 新会话里 Agent 记得用户的忌口和排班, 另一个用户看不到 (冒烟测试 10/10, 端到端 5/5)。
 
 ## 和 AgentCore Memory 对照
 
@@ -43,7 +44,7 @@ flowchart LR
         subgraph Public["公有子网 x2"]
             ALB["ALB<br/>HTTP 80 / HTTPS 443"]
             subgraph ECS["ECS Fargate"]
-                API["API 服务<br/>REST /v1/* + MCP /mcp<br/>鉴权: JWT / token"]
+                API["API 服务<br/>REST /v1/* + MCP /mcp<br/>鉴权: iam / jwt / iam+jwt"]
                 Worker["Worker 服务<br/>mem0.add 抽取事实"]
             end
             NAT["NAT 网关<br/>(可选 CREATE_NAT)"]
@@ -62,15 +63,16 @@ flowchart LR
         Build["CodeBuild → ECR<br/>构建服务镜像"]
     end
 
-    subgraph IdP["身份 (可选)"]
-        KC["Keycloak<br/>keycloak-aws-cn"]
+    subgraph IdP["身份"]
+        KC["Keycloak<br/>keycloak-aws-cn<br/>(jwt 类模式)"]
+        STS["AWS STS<br/>(iam 类模式)"]
     end
 
     subgraph Models["模型"]
         LLM["LLM / Embedding<br/>DeepSeek · 通义 · 智谱 · 硅基流动<br/>自建 OpenAI 兼容接口<br/>或海外 Bedrock (跨境)"]
     end
 
-    Agent -->|"Bearer 用户 JWT"| ALB
+    Agent -->|"用户 JWT / IAM 证明"| ALB
     RT -->|"经 NAT"| ALB
     ALB --> API
     API -->|"检索 mem0.search"| S3V
@@ -78,6 +80,7 @@ flowchart LR
     SQS --> Worker
     Worker -->|"写入记忆"| S3V
     API -. "验签 JWKS" .-> KC
+    API -. "核对 IAM 证明" .-> STS
     API --> LLM
     Worker --> LLM
     API -. secrets .-> SSM
@@ -106,6 +109,8 @@ flowchart LR
 ## 示例场景: 风电场运维助手
 
 **场景**: 某风电企业在宁夏区用 AgentCore Runtime 部署了一个运维助手 Agent, 员工通过企业 Keycloak 登录后使用。员工希望助手"记得我": 下次换个会话、换台设备, 也不用重复介绍自己; 同时员工之间的信息不能串。
+
+下图是 `jwt` 模式的流程; `iam` / `iam+jwt` 模式下 Agent 还会用 Runtime 执行角色签名证明自己的身份, 其余相同。
 
 ```mermaid
 sequenceDiagram
@@ -150,7 +155,7 @@ sequenceDiagram
 | 未登录 (无 token) | 我哪天值班 | 我还不知道您的值班安排 |
 
 几个关键点:
-1. **用户身份只来自 JWT**: Agent 不解析 token, 原样转给记忆服务; 记忆服务验签后取 `sub`。即使 Agent 代码或模型出错, 也读不到别人的记忆。
+1. **用户身份不由模型决定**: `jwt` 类模式下 Agent 不解析 token, 原样转给记忆服务, 记忆服务验签后取 `sub`, 即使 Agent 代码或模型出错也读不到别人的记忆; `iam` 模式下用户 ID 由可信的调用方给出。
 2. **自动读写, 不靠模型决定**: `MemoryHook` 每轮前检索、每轮后写入, 和 AgentCore Memory 的 Strands 集成方式一致。
 3. **写入异步**: 抽取在 Worker 里做, 对话不等它; 约 5 秒后新会话即可检索到。
 4. **不编造**: 示例 Agent 的系统提示要求"没有依据时说不知道", 否则模型可能给没有记忆的用户编出排班。
@@ -164,7 +169,8 @@ mem0-agent-memory-cn/
 ├── memory_service/            # 记忆服务 (服务端 + Agent 侧 SDK)
 │   ├── api.py                 #   REST API /v1/*, 挂载 /mcp, 入口 python -m memory_service.api
 │   ├── worker.py              #   SQS 消费者, 调 mem0.add, 入口 python -m memory_service.worker
-│   ├── auth.py                #   鉴权: jwt (Keycloak/OIDC) | token
+│   ├── auth.py                #   鉴权: jwt | iam | iam+jwt | token
+│   ├── iam_auth.py            #   iam 证明: 预签名 sts:GetCallerIdentity 的生成与校验
 │   ├── core.py                #   请求身份、校验、记忆操作 (REST / MCP / worker 共用)
 │   ├── events.py              #   事件队列: SQS FIFO 或进程内 (本地开发)
 │   └── client.py              #   Agent 侧: MemoryServiceClient + Strands MemoryHook
@@ -186,10 +192,10 @@ mem0-agent-memory-cn/
 ├── scripts/smoke_test.py      # 部署后冒烟测试 (连真实服务)
 ├── tests/                     # 单元测试 (不连 AWS)
 ├── examples/agentcore_runtime/   # 示例: AgentCore Runtime 上的 Agent 接入记忆服务 (已实测)
-├── agents/ app.py examples/*.py validate.py   # 原始 Demo: Agent 与 mem0 同进程
+├── agents/ app.py examples/*.py validate.py   # 原始 Demo: Agent 与 mem0 同进程 (见 docs/legacy-demo.md)
 └── docs/
     ├── legacy-demo.md         # 原始 Demo 说明 (EC2 + Aurora)
-    └── cost-comparison.md
+    └── cost-comparison.md     # 原始 Demo 的成本对比 (Aurora 方案)
 ```
 
 ## 快速开始: 部署到宁夏
@@ -206,7 +212,7 @@ aws ssm put-parameter --region cn-northwest-1 --type SecureString --name mem0-ag
 aws ssm put-parameter --region cn-northwest-1 --type SecureString --name mem0-agent-memory-bedrock-key   --value '<key>'
 ```
 
-3. 用 `jwt` 鉴权时需要一个 OIDC IdP (中国区没有 Cognito 用户池, 可用独立项目 `keycloak-aws-cn` 部署 Keycloak)。没有 IdP 时先用 `AUTH_MODE=token`。
+3. 选鉴权模式 (见"身份与用户隔离"): `jwt` / `iam+jwt` 需要一个 OIDC IdP (中国区没有 Cognito 用户池, 可用独立项目 [keycloak-aws-cn](https://github.com/comdaze/keycloak-aws-cn) 部署 Keycloak); 没有 IdP 时用 `iam` (要先知道 Agent 的执行角色 ARN)。
 
 **部署** (在项目根目录执行; 默认自建 VPC, 栈名 `mem0-agent-memory`)
 
@@ -216,27 +222,39 @@ ALLOWED_CIDR=<你的出口IP>/32 \
 OIDC_ISSUER=http://<keycloak>/realms/agents OIDC_AUDIENCE=memory-api \
 bash infrastructure/deploy_memory_service.sh
 
-# B. 境内模型 + 共享 token 鉴权 (没有 IdP 时)
-ALLOWED_CIDR=<你的出口IP>/32 AUTH_MODE=token bash infrastructure/deploy_memory_service.sh
+# B. 境内模型 + IAM 鉴权 (同 AgentCore Memory, 不需要 IdP)
+ALLOWED_CIDR=<你的出口IP>/32 AUTH_MODE=iam \
+IAM_ALLOWED_PRINCIPALS=arn:aws-cn:iam::<账号>:role/<Agent 执行角色> \
+bash infrastructure/deploy_memory_service.sh
 
-# C. Bedrock 上的 DeepSeek-V3.1 + Cohere 多语言向量 + 共享 token (已实测)
-LLM_PROVIDER=bedrock EMBEDDER_PROVIDER=bedrock AUTH_MODE=token \
+# C. 本次实测的组合: Bedrock 上的 DeepSeek-V3.1 + Cohere 多语言向量 (三种鉴权模式都测过)
+LLM_PROVIDER=bedrock EMBEDDER_PROVIDER=bedrock \
 EXTRA_PARAMS="LLMModel=deepseek.v3-v1:0 EmbedderModel=cohere.embed-multilingual-v3 BedrockRegion=us-west-2" \
-ALLOWED_CIDR=<你的出口IP>/32 bash infrastructure/deploy_memory_service.sh
+ALLOWED_CIDR=<你的出口IP>/32 AUTH_MODE=... bash infrastructure/deploy_memory_service.sh
+
+# 给 VPC 模式的 AgentCore Runtime 用: 加上 CREATE_NAT=true (见下方参数表)
 
 # 复用已有 VPC (子网要能出公网: 公有子网, 或私有子网 + NAT 并加 EXTRA_PARAMS="AssignPublicIp=DISABLED")
 VPC_ID=vpc-xxxx SUBNET_IDS=subnet-aaaa,subnet-bbbb ALLOWED_CIDR=... bash infrastructure/deploy_memory_service.sh
 ```
 
-首次部署约 15 分钟 (主要是 CodeBuild 装依赖)。脚本流程: 检查鉴权配置和 SSM 参数 (token 模式下自动生成 `mem0-agent-memory-token`) → 首次建栈 (任务数 0) → 打包源码上传 S3 → CodeBuild 构建镜像推 ECR → 用新镜像启动 API 和 Worker → 等 `/health` 通过, 打印地址。源码不变时重跑会跳过构建。
+首次部署约 10~15 分钟 (主要是 CodeBuild 装依赖)。脚本流程: 检查鉴权配置和 SSM 参数 (token 模式下自动生成 `mem0-agent-memory-token`) → 首次建栈 (任务数 0) → 打包源码上传 S3 → CodeBuild 构建镜像推 ECR → 用新镜像启动 API 和 Worker → 等 `/health` 通过, 打印地址。源码不变时重跑会跳过构建。
 
 **验证**
 
 ```bash
 pip install boto3 httpx
 python scripts/smoke_test.py --stack mem0-agent-memory --region cn-northwest-1
-# jwt 模式: 先用两个不同用户取 access token, 放进 MEMORY_TEST_JWT_A / MEMORY_TEST_JWT_B 再运行
 ```
+
+脚本按栈输出 `AuthMode` 自动选鉴权方式:
+
+| 模式 | 需要什么 |
+|------|----------|
+| `token` | 无 (自动读 SSM 里的共享 token) |
+| `iam` | 本机 AWS 角色在 `IAM_ALLOWED_PRINCIPALS` 里 |
+| `jwt` | 两个不同用户的 access token, 放进 `MEMORY_TEST_JWT_A` / `MEMORY_TEST_JWT_B` |
+| `iam+jwt` | 以上两样 |
 
 脚本会写入两段对话, 等 Worker 抽取, 再检查检索、用户隔离、删除和 MCP, 结束时清理测试数据。期望输出 `10/10 通过`。
 
@@ -271,7 +289,7 @@ aws ecs update-service --region cn-northwest-1 --cluster mem0-agent-memory --ser
 
 ## 接口
 
-所有接口都要 `Authorization: Bearer <...>`; 可选 `X-Mem0-Agent-Id` 区分不同 Agent。
+鉴权头按模式带 (见"身份与用户隔离"): `jwt` 带 `Authorization: Bearer <用户 JWT>`; `iam` 带 `X-Mem0-Iam-Auth` + `X-Mem0-User-Id`; `iam+jwt` 两样都带; 可选 `X-Mem0-Agent-Id` 区分不同 Agent。客户端 `MemoryServiceClient` 会自动带好。
 
 | 方法 | 路径 | 说明 |
 |------|------|------|
@@ -326,21 +344,22 @@ Keycloak 配置: 给 Agent 用的 client 加一个 Audience mapper, 把 `memory-
 from strands import Agent
 from memory_service.client import MemoryServiceClient, MemoryHook
 
-client = MemoryServiceClient(
-    base_url=API_URL,
-    token_provider=lambda: current_user_access_token(),  # jwt 模式: 每次请求取当前用户 token
-    agent_id="support-bot",
-)
-# token 模式: MemoryServiceClient(base_url=API_URL, token=SHARED_TOKEN, user_id=login_user_id)
+# jwt 模式: 每次请求取当前用户的 access token
+client = MemoryServiceClient(base_url=API_URL, agent_id="support-bot",
+                             token_provider=lambda: current_user_access_token())
+# iam 模式: 用当前进程的 AWS 凭据 (如 Runtime 执行角色) 签名, 用户 ID 由你的后端给
+# client = MemoryServiceClient(base_url=API_URL, iam_server_id="mem0-agent-memory", user_id=uid)
+# iam+jwt 模式: 两样都给
+# client = MemoryServiceClient(base_url=API_URL, iam_server_id="mem0-agent-memory", token=user_jwt)
 agent = Agent(system_prompt="...", hooks=[MemoryHook(client, session_id=sid)])
 agent("我下周要去银川出差")
 ```
 
 `MemoryHook` 每轮开始前用用户输入检索记忆, 临时拼进 system prompt (标明是参考数据不是指令; 不写进对话历史, 避免被再次抽取成新记忆); 每轮结束后把本轮问答发给 `/v1/events`, 再恢复 system prompt。
 
-Agent 跑在 AgentCore Runtime 上时: Runtime 用 VPC 模式, 记忆服务的 ALB 用 `internal`, 安全组只放行 Runtime。用户 JWT 的传递方式:
-- 有备案域名 + HTTPS: Runtime 开 `customJWTAuthorizer` (指向 Keycloak), 并在请求头白名单放行 `Authorization`。
-- 没有域名: Runtime 用 IAM 入站鉴权, 用户 JWT 放在自定义请求头 `X-Amzn-Bedrock-AgentCore-Runtime-Custom-*` 里传给 Agent, Agent 再转给记忆服务。
+Agent 跑在 AgentCore Runtime 上时 (已实测):
+- **网络**: Runtime 用 VPC 模式, 放在 `CREATE_NAT=true` 建的私有子网, 经 NAT 访问记忆服务 (ALB 只放行 NAT 的公网 IP) 和海外 Bedrock。复用已有 VPC 时, 也可以让记忆服务用 `LB_SCHEME=internal`, 安全组放行 Runtime。
+- **用户身份**: 没有备案域名时, Runtime 用 IAM 入站鉴权, 用户 JWT (或 iam 模式下的用户 ID) 放在自定义请求头 `X-Amzn-Bedrock-AgentCore-Runtime-Custom-*` 里透传给 Agent。有备案域名 + HTTPS 后, Runtime 可改用 `customJWTAuthorizer` (指向 Keycloak) 并放行 `Authorization` 头 (未实测)。
 
 ## 模型适配
 
@@ -378,6 +397,7 @@ EXTRA_PARAMS="LLMModel=deepseek-ai/DeepSeek-V3 EmbedderModel=BAAI/bge-m3 Embedde
 | HTTPS 证书 | 必须是可信证书; 自签名证书的内网服务暂不支持, 请用 HTTP 或可信证书 |
 | 换模型 | 换 embedding 模型或维度时要换新的 `VectorIndexName` |
 
+- **实测范围**: 只在 AWS 上实测了 Bedrock (DeepSeek-V3.1 + Cohere)。境内直连、硅基流动、自建接口的配置构造有单元测试, 但还没用真实 key 跑过, 上线前请先跑 `scripts/smoke_test.py`。
 - mem0 抽取要求模型返回 JSON (`response_format=json_object`), DeepSeek / 通义 / 智谱都支持。
 - mem0 2.2.1 对 Bedrock 上的 DeepSeek 等模型走旧的 InvokeModel, 返回解析不了; `memory/bedrock_converse.py` 让它们改走 Converse API。
 - DeepSeek-V3.1 在 Bedrock 上不在 us-east-1, 用 `BedrockRegion=us-west-2`。
@@ -399,9 +419,14 @@ EXTRA_PARAMS="LLMModel=deepseek-ai/DeepSeek-V3 EmbedderModel=BAAI/bge-m3 Embedde
 
 ## 测试
 
+| 测试 | 命令 | 说明 |
+|------|------|------|
+| 单元测试 | `python -m pytest tests -q` | 不连 AWS, 89 个; 覆盖鉴权 (含伪造 JWT / IAM 证明)、用户隔离、队列、Hook、模型配置 |
+| 冒烟测试 | `python scripts/smoke_test.py` | 连部署好的服务, 10 项检查 |
+| 端到端 | 见 [examples/agentcore_runtime](examples/agentcore_runtime/README.md) | AgentCore Runtime 上的 Agent 调用记忆服务 |
+
 ```bash
-python -m pytest tests -q          # 单元测试, 不连 AWS
-MEMORY_API_TOKEN=<随机串> python -m memory_service.api   # 本地运行, 不设 MEMORY_QUEUE_URL 时事件在进程内处理
+MEMORY_API_TOKEN=<随机串> python -m memory_service.api   # 本地运行 (token 模式), 不设 MEMORY_QUEUE_URL 时事件在进程内处理
 ```
 
 ## 中国区踩坑记录
@@ -414,13 +439,30 @@ MEMORY_API_TOKEN=<随机串> python -m memory_service.api   # 本地运行, 不�
 | cfn-lint 报 `AWS::S3Vectors::*` 不存在 | 它的区域数据过时, 以 `aws cloudformation describe-type` 为准 |
 | 中国区没有 Cognito 用户池 | 自建 Keycloak |
 | 公网 443 需要 ICP 备案域名 | 没域名时先走内网 / HTTP 方案 |
+| mem0 2.2.1 调 Bedrock 上的 DeepSeek 返回解析不了 | `memory/bedrock_converse.py` 改走 Converse API |
+| mem0 2.2.1 的 S3 Vectors 多条件过滤报 `Invalid filter` | `memory/s3vectors_store.py` 改写成 `$and` |
+| AgentCore Runtime 的 PUBLIC 模式出口 IP 不固定 | 用 VPC 模式 + NAT, ALB 只放行 NAT 的 IP |
 
 ## 已知限制
 
 - 服务端没有短期记忆的原始事件回放 (对标 `ListEvents`)。
-- 默认 HTTP; 生产需要 `CERTIFICATE_ARN` 开 HTTPS。
+- 默认 HTTP; 生产需要 `CERTIFICATE_ARN` 开 HTTPS。HTTP 下 JWT 和 IAM 证明 (约 15 分钟有效) 都是明文, 只适合测试。
+- `iam` 模式下白名单里的角色可以代表任何用户读写记忆 (和 AgentCore Memory 一样); 需要严格隔离时用 `jwt` / `iam+jwt`。
+- ALB 名字固定为 `<栈名>-alb`, 已部署的栈不能直接改 `LB_SCHEME` (要换栈名重新部署)。
+- 清理时默认保留 S3 Vectors 向量桶; 之后用同一个栈名重新部署会因向量桶已存在而失败, 要么清理时加 `DELETE_VECTORS=yes`, 要么换栈名。
 - mem0 的变更历史存在任务本地 SQLite (`MEM0_DIR`), 任务重启会丢失, 不影响记忆本身。
 - pgvector 模式需要自备 Aurora / PostgreSQL (可用 `memory-infra.yaml` 建), 模板不负责建库。
+
+## 费用
+
+| 资源 | 计费方式 | 备注 |
+|------|----------|------|
+| ECS Fargate (API + Worker) | 按 vCPU / 内存小时 | 默认各 1 个任务 (0.5 vCPU / 1 GB) |
+| ALB | 按小时 + LCU | |
+| NAT 网关 (可选) | 按小时 + 流量 | 只有 `CREATE_NAT=true` 才有 |
+| S3 Vectors | 按存储和查询 | 记忆量小时几乎为 0 |
+| SQS / CloudWatch / SSM | 按用量 | 很少 |
+| 模型调用 | 按 token, 看所选供应商 | 每轮对话: 1 次向量化 (检索) + 1 次抽取 + 若干次向量化 (写入) |
 
 ## 清理
 
@@ -429,4 +471,4 @@ STACK=mem0-agent-memory bash infrastructure/destroy_memory_service.sh           
 STACK=mem0-agent-memory DELETE_VECTORS=yes bash infrastructure/destroy_memory_service.sh   # 连 S3 Vectors 里的记忆一起删
 ```
 
-脚本会先清空源码桶和 ECR 仓库 (否则删栈失败), 再删栈。S3 Vectors 向量桶和索引设了 `Retain`, 默认保留; `DELETE_VECTORS=yes` 才删除, **删除后记忆无法恢复**。SSM 里的 key 不会删除。原始 Demo 的清理见 [docs/legacy-demo.md](docs/legacy-demo.md)。
+脚本会先清空源码桶和 ECR 仓库 (否则删栈失败), 再删栈。S3 Vectors 向量桶和索引设了 `Retain`, 默认保留; `DELETE_VECTORS=yes` 才删除, **删除后记忆无法恢复**。SSM 里的 key 不会删除。示例 Agent 的清理见 [examples/agentcore_runtime](examples/agentcore_runtime/README.md#清理), 原始 Demo 的清理见 [docs/legacy-demo.md](docs/legacy-demo.md)。
