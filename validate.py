@@ -229,7 +229,7 @@ CHECKS = [
 
 def main() -> int:
     print("=" * 60)
-    print("StrandsAgent-Mem0 连通性校验")
+    print("mem0-agent-memory-cn 连通性校验")
     print("=" * 60 + "\n")
 
     passed = 0

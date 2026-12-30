@@ -1,0 +1,927 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Mem0 Memory Service on ECS Fargate (跨分区可移植: AWS 中国区 或 海外区)。
+  API 服务 (REST /v1/* + MCP /mcp, 在 ALB 后) + Worker 服务 (消费 SQS FIFO, 异步抽取)。
+  不传 VpcId 时自建 VPC (2 个公有子网 + IGW); 也可复用已有 VPC。
+  用 infrastructure/deploy_memory_service.sh 一键部署, 不要直接手动建栈。
+
+Parameters:
+  # ---------- 网络: 留空则自建 VPC ----------
+  VpcId:
+    Type: String
+    Default: ""
+    AllowedPattern: "^$|^vpc-[a-f0-9]+$"
+    Description: 复用已有 VPC 时填写 (同时填 SubnetIds); 留空则新建 10.98.0.0/16 VPC + 2 个公有子网
+
+  SubnetIds:
+    Type: CommaDelimitedList
+    Default: ""
+    Description: >
+      复用已有 VPC 时填写, ALB 与 Fargate 任务所在子网, 至少 2 个不同 AZ。
+      公有子网时 AssignPublicIp 需为 ENABLED (无 NAT 时用于拉镜像和访问模型 API)。
+
+  AssignPublicIp:
+    Type: String
+    Default: ENABLED
+    AllowedValues: [ENABLED, DISABLED]
+    Description: 私有子网 + NAT 时设为 DISABLED
+
+  LoadBalancerScheme:
+    Type: String
+    Default: internet-facing
+    AllowedValues: [internet-facing, internal]
+    Description: AgentCore Gateway 从公网调用时用 internet-facing; 只给同 VPC 调用用 internal
+
+  AllowedCidr:
+    Type: String
+    AllowedPattern: "^([0-9]{1,3}\\.){3}[0-9]{1,3}/[0-9]{1,2}$"
+    Description: 允许访问 ALB 的来源网段。不要用 0.0.0.0/0 除非已配 HTTPS
+
+  CertificateArn:
+    Type: String
+    Default: ""
+    Description: 可选, ACM 证书 ARN。填写后启用 HTTPS 443; 留空只开 HTTP 80 (token 明文传输, 仅限测试)
+
+  ImageTag:
+    Type: String
+    Default: latest
+    Description: ECR 镜像标签 (deploy_memory_service.sh 自动传入构建出的标签)
+
+  DesiredCount:
+    Type: Number
+    Default: 1
+    MinValue: 0
+    MaxValue: 10
+    Description: API 任务数。首次建栈时脚本先传 0, 镜像构建完再更新
+
+  WorkerDesiredCount:
+    Type: Number
+    Default: 1
+    MinValue: 0
+    MaxValue: 20
+    Description: Worker 任务数 (抽取吞吐不够时加)
+
+  McpEnabled:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: 是否在 /mcp 提供 remember / recall / forget 工具
+
+  TaskCpu:
+    Type: String
+    Default: "512"
+    AllowedValues: ["256", "512", "1024", "2048"]
+
+  TaskMemory:
+    Type: String
+    Default: "1024"
+    AllowedValues: ["512", "1024", "2048", "4096"]
+
+  BaseImage:
+    Type: String
+    Default: public.ecr.aws/docker/library/python:3.12-slim
+    Description: Dockerfile 基础镜像 (中国区拉不到时换成本账号 ECR 里的副本)
+
+  PipIndexUrl:
+    Type: String
+    Default: https://repo.huaweicloud.com/repository/pypi/simple/
+    Description: 构建镜像时 pip 用的源
+
+  # ---------- 向量库 ----------
+  VectorStore:
+    Type: String
+    Default: s3_vectors
+    AllowedValues: [s3_vectors, pgvector]
+    Description: s3_vectors = 按用量计费, 无闲时成本 (默认); pgvector = 复用 Infra 栈的 Aurora, 支持 BM25 混合检索
+  VectorIndexName:
+    Type: String
+    Default: memories
+    AllowedPattern: "^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$"
+    Description: S3 Vectors 索引名。换 embedding 模型或维度时要换新索引名
+
+  # ---------- pgvector (仅 VectorStore=pgvector) ----------
+  PgHost:
+    Type: String
+    Default: ""
+    Description: Aurora / PostgreSQL 写节点地址
+  PgPort:
+    Type: String
+    Default: "5432"
+  PgDatabase:
+    Type: String
+    Default: mem0
+  DBSecurityGroupId:
+    Type: String
+    Default: ""
+    AllowedPattern: "^$|^sg-[a-f0-9]+$"
+    Description: 可选, 数据库安全组; 填了会自动放行任务访问 5432
+
+  # ---------- 鉴权: Keycloak / OIDC ----------
+  AuthMode:
+    Type: String
+    Default: jwt
+    AllowedValues: [jwt, token]
+    Description: jwt = 验终端用户 access token (企业推荐); token = 共享密钥 + X-Mem0-User-Id 头 (仅内网/测试)
+  OidcIssuer:
+    Type: String
+    Default: ""
+    Description: jwt 模式必填, 与 token 的 iss 完全一致, 如 https://sso.example.com/realms/acme
+  OidcAudience:
+    Type: String
+    Default: ""
+    Description: 期望的 aud, 逗号分隔 (Keycloak 需配 audience mapper); 与 OidcAllowedClients 至少填一个
+  OidcAllowedClients:
+    Type: String
+    Default: ""
+    Description: 允许的 azp (Keycloak client id), 逗号分隔
+  OidcUserClaim:
+    Type: String
+    Default: sub
+    Description: 用户 ID 取自哪个 claim (sub / preferred_username / 自定义)
+  OidcJwksUrl:
+    Type: String
+    Default: ""
+    Description: 可选, 留空则从 {issuer}/.well-known/openid-configuration 发现
+
+  # ---------- 密钥 (SSM SecureString 参数名, 不含开头的 /) ----------
+  ApiTokenParameter:
+    Type: String
+    Default: mem0-agent-memory-token
+    Description: token 模式的共享 bearer token (jwt 模式不用)
+  DBPasswordParameter:
+    Type: String
+    Default: mem0-agent-memory-db-password
+  LLMKeyParameter:
+    Type: String
+    Default: mem0-agent-memory-deepseek-key
+  EmbedderKeyParameter:
+    Type: String
+    Default: mem0-agent-memory-dashscope-key
+  BedrockKeyParameter:
+    Type: String
+    Default: mem0-agent-memory-bedrock-key
+    Description: 海外区 Bedrock API key (provider=bedrock 时使用, 跨境调用 Global Bedrock)
+
+  # ---------- 模型 ----------
+  LLMProvider:
+    Type: String
+    Default: deepseek
+    AllowedValues: [deepseek, qwen, zhipu, openai_compatible, bedrock, openai]
+    Description: 默认境内 DeepSeek; bedrock 为跨境调用海外区 (需合规)
+  LLMModel:
+    Type: String
+    Default: deepseek-chat
+    Description: deepseek-chat / qwen-plus / glm-4-plus; bedrock 时用 inference profile ID
+  LLMBaseUrl:
+    Type: String
+    Default: ""
+    Description: 留空用 provider 默认地址; openai_compatible (自建 vLLM 等) 必填
+  EmbedderProvider:
+    Type: String
+    Default: qwen
+    AllowedValues: [qwen, zhipu, openai_compatible, bedrock, openai]
+    Description: 默认境内通义 text-embedding-v3
+  EmbedderModel:
+    Type: String
+    Default: text-embedding-v3
+    Description: text-embedding-v3 (1024 维) / embedding-3 (智谱) / 自建 BGE-M3
+  EmbedderBaseUrl:
+    Type: String
+    Default: ""
+    Description: 留空用 provider 默认地址; openai_compatible 必填
+  BedrockRegion:
+    Type: String
+    Default: us-east-1
+    Description: 调用 Bedrock 的海外区域 (需与 LLMModel 的 inference profile 前缀一致)
+  EmbedderDims:
+    Type: Number
+    Default: 1024
+
+  DBUser:
+    Type: String
+    Default: postgres
+  PgCollection:
+    Type: String
+    Default: memories
+
+Rules:
+  PgvectorNeedsHost:
+    RuleCondition: !Equals [!Ref VectorStore, pgvector]
+    Assertions:
+      - Assert: !Not [!Equals [!Ref PgHost, ""]]
+        AssertDescription: VectorStore=pgvector 时必须填 PgHost
+  JwtNeedsIssuer:
+    RuleCondition: !Equals [!Ref AuthMode, jwt]
+    Assertions:
+      - Assert: !Not [!Equals [!Ref OidcIssuer, ""]]
+        AssertDescription: AuthMode=jwt 时必须填 OidcIssuer
+      - Assert: !Or
+          - !Not [!Equals [!Ref OidcAudience, ""]]
+          - !Not [!Equals [!Ref OidcAllowedClients, ""]]
+        AssertDescription: AuthMode=jwt 时 OidcAudience 和 OidcAllowedClients 至少填一个
+
+Conditions:
+  UseHttps: !Not [!Equals [!Ref CertificateArn, ""]]
+  LLMIsBedrock: !Equals [!Ref LLMProvider, bedrock]
+  EmbedderIsBedrock: !Equals [!Ref EmbedderProvider, bedrock]
+  AnyBedrock: !Or [!Condition LLMIsBedrock, !Condition EmbedderIsBedrock]
+  # 首次建栈 (DesiredCount=0, 镜像还没构建) 时 worker 也不起
+  ImageReady: !Not [!Equals [!Ref DesiredCount, 0]]
+  UseTokenAuth: !Equals [!Ref AuthMode, token]
+  UseS3Vectors: !Equals [!Ref VectorStore, s3_vectors]
+  UsePgvector: !Equals [!Ref VectorStore, pgvector]
+  CreateVpc: !Equals [!Ref VpcId, ""]
+  AddDbIngress: !And [!Condition UsePgvector, !Not [!Equals [!Ref DBSecurityGroupId, ""]]]
+
+Resources:
+
+  # ============================================================
+  # (可选) 自建 VPC: 2 个公有子网 + IGW (VpcId 留空时)
+  # ============================================================
+  Vpc:
+    Type: AWS::EC2::VPC
+    Condition: CreateVpc
+    Properties:
+      CidrBlock: 10.98.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags: [{Key: Name, Value: !Sub "${AWS::StackName}-vpc"}]
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Condition: CreateVpc
+    Properties:
+      Tags: [{Key: Name, Value: !Sub "${AWS::StackName}-igw"}]
+
+  IGWAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Condition: CreateVpc
+    Properties:
+      VpcId: !Ref Vpc
+      InternetGatewayId: !Ref InternetGateway
+
+  PublicSubnetA:
+    Type: AWS::EC2::Subnet
+    Condition: CreateVpc
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.98.1.0/24
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      MapPublicIpOnLaunch: true
+      Tags: [{Key: Name, Value: !Sub "${AWS::StackName}-public-a"}]
+
+  PublicSubnetB:
+    Type: AWS::EC2::Subnet
+    Condition: CreateVpc
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.98.2.0/24
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      MapPublicIpOnLaunch: true
+      Tags: [{Key: Name, Value: !Sub "${AWS::StackName}-public-b"}]
+
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Condition: CreateVpc
+    Properties:
+      VpcId: !Ref Vpc
+
+  DefaultRoute:
+    Type: AWS::EC2::Route
+    Condition: CreateVpc
+    DependsOn: IGWAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  SubnetARoute:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Condition: CreateVpc
+    Properties:
+      SubnetId: !Ref PublicSubnetA
+      RouteTableId: !Ref PublicRouteTable
+
+  SubnetBRoute:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Condition: CreateVpc
+    Properties:
+      SubnetId: !Ref PublicSubnetB
+      RouteTableId: !Ref PublicRouteTable
+
+  # 自建 VPC 时让 ALB / 服务等路由就绪 (条件资源不能直接写进 DependsOn)
+  NetworkReady:
+    Type: AWS::CloudFormation::WaitConditionHandle
+    Metadata:
+      Route: !If [CreateVpc, !Ref DefaultRoute, ""]
+      SubnetA: !If [CreateVpc, !Ref SubnetARoute, ""]
+      SubnetB: !If [CreateVpc, !Ref SubnetBRoute, ""]
+
+  # ============================================================
+  # 构建: S3 源码桶 + ECR + CodeBuild
+  # ============================================================
+  SourceBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "${AWS::StackName}-src-${AWS::AccountId}-${AWS::Region}"
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireOldSource
+            Status: Enabled
+            ExpirationInDays: 30
+
+  # ============================================================
+  # 长期记忆向量库: S3 Vectors (VectorStore=s3_vectors)
+  # ============================================================
+  VectorBucket:
+    Type: AWS::S3Vectors::VectorBucket
+    Condition: UseS3Vectors
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      VectorBucketName: !Sub "${AWS::StackName}-vectors-${AWS::AccountId}"
+
+  VectorIndex:
+    Type: AWS::S3Vectors::Index
+    Condition: UseS3Vectors
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    DependsOn: VectorBucket
+    Properties:
+      VectorBucketName: !Sub "${AWS::StackName}-vectors-${AWS::AccountId}"
+      IndexName: !Ref VectorIndexName
+      DataType: float32
+      Dimension: !Ref EmbedderDims
+      DistanceMetric: cosine
+      MetadataConfiguration:
+        # 记忆正文不参与过滤, 不占可过滤元数据额度
+        NonFilterableMetadataKeys: [data]
+
+  # ============================================================
+  # 事件队列: SQS FIFO (同一用户按顺序, event_id 去重) + 死信队列
+  # ============================================================
+  DeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "${AWS::StackName}-events-dlq.fifo"
+      FifoQueue: true
+      SqsManagedSseEnabled: true
+      MessageRetentionPeriod: 1209600
+
+  EventQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "${AWS::StackName}-events.fifo"
+      FifoQueue: true
+      ContentBasedDeduplication: false
+      SqsManagedSseEnabled: true
+      VisibilityTimeout: 180
+      MessageRetentionPeriod: 345600
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt DeadLetterQueue.Arn
+        maxReceiveCount: 5
+
+  DeadLetterAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${AWS::StackName}-events-dlq-not-empty"
+      AlarmDescription: Memory events failed extraction and landed in the DLQ
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - {Name: QueueName, Value: !GetAtt DeadLetterQueue.QueueName}
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+
+  Repository:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: !Sub "${AWS::StackName}"
+      ImageScanningConfiguration: {ScanOnPush: true}
+      LifecyclePolicy:
+        LifecyclePolicyText: >
+          {"rules":[{"rulePriority":1,"description":"keep last 10",
+          "selection":{"tagStatus":"any","countType":"imageCountMoreThan","countNumber":10},
+          "action":{"type":"expire"}}]}
+
+  BuildRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: codebuild.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: build
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogGroup, logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/codebuild/${AWS::StackName}*"
+              - Effect: Allow
+                Action: [s3:GetObject, s3:GetObjectVersion]
+                Resource: !Sub "${SourceBucket.Arn}/*"
+              - Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: "*"
+              - Effect: Allow
+                Action:
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:BatchGetImage
+                  - ecr:GetDownloadUrlForLayer
+                  - ecr:InitiateLayerUpload
+                  - ecr:UploadLayerPart
+                  - ecr:CompleteLayerUpload
+                  - ecr:PutImage
+                Resource: !GetAtt Repository.Arn
+
+  BuildProject:
+    Type: AWS::CodeBuild::Project
+    Properties:
+      Name: !Sub "${AWS::StackName}-image"
+      ServiceRole: !GetAtt BuildRole.Arn
+      TimeoutInMinutes: 30
+      Artifacts: {Type: NO_ARTIFACTS}
+      Source:
+        Type: S3
+        Location: !Sub "${SourceBucket}/source.zip"
+        BuildSpec: |
+          version: 0.2
+          phases:
+            pre_build:
+              commands:
+                - REGISTRY="${REPO_URI%%/*}"
+                - aws ecr get-login-password --region "$AWS_REGION" | docker login --username AWS --password-stdin "$REGISTRY"
+            build:
+              commands:
+                - docker build -f Dockerfile.memory --build-arg BASE_IMAGE="$BASE_IMAGE" --build-arg PIP_INDEX_URL="$PIP_INDEX_URL" -t "$REPO_URI:$IMAGE_TAG" .
+            post_build:
+              commands:
+                - docker push "$REPO_URI:$IMAGE_TAG"
+      Environment:
+        Type: LINUX_CONTAINER
+        ComputeType: BUILD_GENERAL1_SMALL
+        Image: aws/codebuild/standard:7.0
+        PrivilegedMode: true
+        EnvironmentVariables:
+          - {Name: REPO_URI, Value: !GetAtt Repository.RepositoryUri}
+          - {Name: IMAGE_TAG, Value: latest}
+          - {Name: BASE_IMAGE, Value: !Ref BaseImage}
+          - {Name: PIP_INDEX_URL, Value: !Ref PipIndexUrl}
+
+  # ============================================================
+  # 网络: ALB SG + 任务 SG + Aurora 放行
+  # ============================================================
+  AlbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: !Sub "${AWS::StackName} ALB"
+      VpcId: !If [CreateVpc, !Ref Vpc, !Ref VpcId]
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: !If [UseHttps, 443, 80]
+          ToPort: !If [UseHttps, 443, 80]
+          CidrIp: !Ref AllowedCidr
+
+  TaskSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: !Sub "${AWS::StackName} Fargate tasks (api + worker)"
+      VpcId: !If [CreateVpc, !Ref Vpc, !Ref VpcId]
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 8000
+          ToPort: 8000
+          SourceSecurityGroupId: !Ref AlbSecurityGroup
+      SecurityGroupEgress:
+        - IpProtocol: "-1"
+          CidrIp: 0.0.0.0/0
+          Description: ECR, model APIs, Aurora
+
+  DBIngressFromTask:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: AddDbIngress
+    Properties:
+      GroupId: !Ref DBSecurityGroupId
+      IpProtocol: tcp
+      FromPort: 5432
+      ToPort: 5432
+      SourceSecurityGroupId: !Ref TaskSecurityGroup
+      Description: Postgres from memory service tasks
+
+  # ============================================================
+  # ALB
+  # ============================================================
+  LoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    DependsOn: NetworkReady
+    Properties:
+      Name: !Sub "${AWS::StackName}-alb"
+      Scheme: !Ref LoadBalancerScheme
+      Type: application
+      Subnets: !If [CreateVpc, [!Ref PublicSubnetA, !Ref PublicSubnetB], !Ref SubnetIds]
+      SecurityGroups: [!Ref AlbSecurityGroup]
+      LoadBalancerAttributes:
+        - {Key: idle_timeout.timeout_seconds, Value: "120"}
+
+  TargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub "${AWS::StackName}-tg"
+      VpcId: !If [CreateVpc, !Ref Vpc, !Ref VpcId]
+      Protocol: HTTP
+      Port: 8000
+      TargetType: ip
+      HealthCheckPath: /health
+      HealthCheckIntervalSeconds: 15
+      HealthyThresholdCount: 2
+      Matcher: {HttpCode: "200"}
+      TargetGroupAttributes:
+        - {Key: deregistration_delay.timeout_seconds, Value: "30"}
+
+  Listener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Port: !If [UseHttps, 443, 80]
+      Protocol: !If [UseHttps, HTTPS, HTTP]
+      Certificates: !If
+        - UseHttps
+        - [{CertificateArn: !Ref CertificateArn}]
+        - !Ref AWS::NoValue
+      SslPolicy: !If [UseHttps, ELBSecurityPolicy-TLS13-1-2-2021-06, !Ref AWS::NoValue]
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref TargetGroup
+
+  # ============================================================
+  # ECS
+  # ============================================================
+  Cluster:
+    Type: AWS::ECS::Cluster
+    Properties:
+      ClusterName: !Sub "${AWS::StackName}"
+      ClusterSettings:
+        - {Name: containerInsights, Value: enabled}
+
+  LogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/ecs/${AWS::StackName}"
+      RetentionInDays: 30
+
+  ExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ecs-tasks.amazonaws.com}
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy"
+      Policies:
+        - PolicyName: read-secrets
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: ssm:GetParameters
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${ApiTokenParameter}"
+                  - !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${DBPasswordParameter}"
+                  - !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${LLMKeyParameter}"
+                  - !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${EmbedderKeyParameter}"
+                  - !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${BedrockKeyParameter}"
+
+  ApiTaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Description: API tasks - only send events to the queue
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ecs-tasks.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: send-events
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: sqs:SendMessage
+                Resource: !GetAtt EventQueue.Arn
+        - !If
+          - UseS3Vectors
+          - PolicyName: read-vectors
+            PolicyDocument:
+              Version: "2012-10-17"
+              Statement:
+                - Effect: Allow
+                  Action:
+                    - s3vectors:GetVectorBucket
+                    - s3vectors:GetIndex
+                    - s3vectors:QueryVectors
+                    - s3vectors:GetVectors
+                    - s3vectors:ListVectors
+                    - s3vectors:DeleteVectors
+                  Resource:
+                    - !Sub "arn:${AWS::Partition}:s3vectors:${AWS::Region}:${AWS::AccountId}:bucket/${AWS::StackName}-vectors-${AWS::AccountId}"
+                    - !Sub "arn:${AWS::Partition}:s3vectors:${AWS::Region}:${AWS::AccountId}:bucket/${AWS::StackName}-vectors-${AWS::AccountId}/index/*"
+          - !Ref AWS::NoValue
+
+  WorkerTaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Description: Worker tasks - consume events from the queue
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ecs-tasks.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: consume-events
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - sqs:ReceiveMessage
+                  - sqs:DeleteMessage
+                  - sqs:ChangeMessageVisibility
+                  - sqs:GetQueueAttributes
+                Resource: !GetAtt EventQueue.Arn
+        - !If
+          - UseS3Vectors
+          - PolicyName: write-vectors
+            PolicyDocument:
+              Version: "2012-10-17"
+              Statement:
+                - Effect: Allow
+                  Action:
+                    - s3vectors:GetVectorBucket
+                    - s3vectors:GetIndex
+                    - s3vectors:PutVectors
+                    - s3vectors:QueryVectors
+                    - s3vectors:GetVectors
+                    - s3vectors:ListVectors
+                    - s3vectors:DeleteVectors
+                  Resource:
+                    - !Sub "arn:${AWS::Partition}:s3vectors:${AWS::Region}:${AWS::AccountId}:bucket/${AWS::StackName}-vectors-${AWS::AccountId}"
+                    - !Sub "arn:${AWS::Partition}:s3vectors:${AWS::Region}:${AWS::AccountId}:bucket/${AWS::StackName}-vectors-${AWS::AccountId}/index/*"
+          - !Ref AWS::NoValue
+
+  ApiTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub "${AWS::StackName}-api"
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: !Ref TaskCpu
+      Memory: !Ref TaskMemory
+      RuntimePlatform: {CpuArchitecture: X86_64, OperatingSystemFamily: LINUX}
+      ExecutionRoleArn: !GetAtt ExecutionRole.Arn
+      TaskRoleArn: !GetAtt ApiTaskRole.Arn
+      ContainerDefinitions:
+        - Name: memory-api
+          Image: !Sub "${Repository.RepositoryUri}:${ImageTag}"
+          Essential: true
+          PortMappings: [{ContainerPort: 8000, Protocol: tcp}]
+          ReadonlyRootFilesystem: false
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref LogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: api
+          Environment:
+            - {Name: AWS_REGION, Value: !Ref AWS::Region}
+            - {Name: LLM_PROVIDER, Value: !Ref LLMProvider}
+            - {Name: LLM_MODEL, Value: !Ref LLMModel}
+            - {Name: LLM_BASE_URL, Value: !Ref LLMBaseUrl}
+            - {Name: EMBEDDER_PROVIDER, Value: !Ref EmbedderProvider}
+            - {Name: EMBEDDER_MODEL, Value: !Ref EmbedderModel}
+            - {Name: EMBEDDER_BASE_URL, Value: !Ref EmbedderBaseUrl}
+            - {Name: EMBEDDER_DIMS, Value: !Ref EmbedderDims}
+            - {Name: BEDROCK_REGION, Value: !Ref BedrockRegion}
+            - {Name: VECTOR_STORE_PROVIDER, Value: !Ref VectorStore}
+            - {Name: S3VECTORS_BUCKET, Value: !If [UseS3Vectors, !Sub "${AWS::StackName}-vectors-${AWS::AccountId}", ""]}
+            - {Name: S3VECTORS_INDEX, Value: !Ref VectorIndexName}
+            - {Name: PGVECTOR_HOST, Value: !Ref PgHost}
+            - {Name: PGVECTOR_PORT, Value: !Ref PgPort}
+            - {Name: PGVECTOR_DBNAME, Value: !Ref PgDatabase}
+            - {Name: PGVECTOR_USER, Value: !Ref DBUser}
+            - {Name: PGVECTOR_COLLECTION, Value: !Ref PgCollection}
+            - {Name: PGVECTOR_SSLMODE, Value: require}
+            - {Name: SESSION_BACKEND, Value: file}
+            - {Name: MEMORY_QUEUE_URL, Value: !Ref EventQueue}
+            - {Name: MCP_ENABLED, Value: !Ref McpEnabled}
+            - {Name: MEMORY_AUTH_MODE, Value: !Ref AuthMode}
+            - {Name: OIDC_ISSUER, Value: !Ref OidcIssuer}
+            - {Name: OIDC_AUDIENCE, Value: !Ref OidcAudience}
+            - {Name: OIDC_ALLOWED_CLIENTS, Value: !Ref OidcAllowedClients}
+            - {Name: OIDC_USER_CLAIM, Value: !Ref OidcUserClaim}
+            - {Name: OIDC_JWKS_URL, Value: !Ref OidcJwksUrl}
+            - {Name: MEM0_DIR, Value: /tmp/.mem0}
+          Secrets:
+            - !If
+              - UseTokenAuth
+              - Name: MEMORY_API_TOKEN
+                ValueFrom: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${ApiTokenParameter}"
+              - !Ref AWS::NoValue
+            - !If
+              - UsePgvector
+              - Name: PGVECTOR_PASSWORD
+                ValueFrom: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${DBPasswordParameter}"
+              - !Ref AWS::NoValue
+            - !If
+              - LLMIsBedrock
+              - !Ref AWS::NoValue
+              - Name: LLM_API_KEY
+                ValueFrom: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${LLMKeyParameter}"
+            - !If
+              - EmbedderIsBedrock
+              - !Ref AWS::NoValue
+              - Name: EMBEDDER_API_KEY
+                ValueFrom: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${EmbedderKeyParameter}"
+            # botocore 读到这个变量就对 bedrock / bedrock-runtime 用 Bearer 认证,
+            # 不用任务角色 (中国区凭据) 签名
+            - !If
+              - AnyBedrock
+              - Name: AWS_BEARER_TOKEN_BEDROCK
+                ValueFrom: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${BedrockKeyParameter}"
+              - !Ref AWS::NoValue
+
+  WorkerTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub "${AWS::StackName}-worker"
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: !Ref TaskCpu
+      Memory: !Ref TaskMemory
+      RuntimePlatform: {CpuArchitecture: X86_64, OperatingSystemFamily: LINUX}
+      ExecutionRoleArn: !GetAtt ExecutionRole.Arn
+      TaskRoleArn: !GetAtt WorkerTaskRole.Arn
+      ContainerDefinitions:
+        - Name: memory-worker
+          Image: !Sub "${Repository.RepositoryUri}:${ImageTag}"
+          Essential: true
+          Command: [python, -m, memory_service.worker]
+          StopTimeout: 120
+          ReadonlyRootFilesystem: false
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref LogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: worker
+          Environment:
+            - {Name: AWS_REGION, Value: !Ref AWS::Region}
+            - {Name: LLM_PROVIDER, Value: !Ref LLMProvider}
+            - {Name: LLM_MODEL, Value: !Ref LLMModel}
+            - {Name: LLM_BASE_URL, Value: !Ref LLMBaseUrl}
+            - {Name: EMBEDDER_PROVIDER, Value: !Ref EmbedderProvider}
+            - {Name: EMBEDDER_MODEL, Value: !Ref EmbedderModel}
+            - {Name: EMBEDDER_BASE_URL, Value: !Ref EmbedderBaseUrl}
+            - {Name: EMBEDDER_DIMS, Value: !Ref EmbedderDims}
+            - {Name: BEDROCK_REGION, Value: !Ref BedrockRegion}
+            - {Name: VECTOR_STORE_PROVIDER, Value: !Ref VectorStore}
+            - {Name: S3VECTORS_BUCKET, Value: !If [UseS3Vectors, !Sub "${AWS::StackName}-vectors-${AWS::AccountId}", ""]}
+            - {Name: S3VECTORS_INDEX, Value: !Ref VectorIndexName}
+            - {Name: PGVECTOR_HOST, Value: !Ref PgHost}
+            - {Name: PGVECTOR_PORT, Value: !Ref PgPort}
+            - {Name: PGVECTOR_DBNAME, Value: !Ref PgDatabase}
+            - {Name: PGVECTOR_USER, Value: !Ref DBUser}
+            - {Name: PGVECTOR_COLLECTION, Value: !Ref PgCollection}
+            - {Name: PGVECTOR_SSLMODE, Value: require}
+            - {Name: SESSION_BACKEND, Value: file}
+            - {Name: MEMORY_QUEUE_URL, Value: !Ref EventQueue}
+            - {Name: MEM0_DIR, Value: /tmp/.mem0}
+          Secrets:
+            - !If
+              - UsePgvector
+              - Name: PGVECTOR_PASSWORD
+                ValueFrom: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${DBPasswordParameter}"
+              - !Ref AWS::NoValue
+            - !If
+              - LLMIsBedrock
+              - !Ref AWS::NoValue
+              - Name: LLM_API_KEY
+                ValueFrom: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${LLMKeyParameter}"
+            - !If
+              - EmbedderIsBedrock
+              - !Ref AWS::NoValue
+              - Name: EMBEDDER_API_KEY
+                ValueFrom: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${EmbedderKeyParameter}"
+            # botocore 读到这个变量就对 bedrock / bedrock-runtime 用 Bearer 认证,
+            # 不用任务角色 (中国区凭据) 签名
+            - !If
+              - AnyBedrock
+              - Name: AWS_BEARER_TOKEN_BEDROCK
+                ValueFrom: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${BedrockKeyParameter}"
+              - !Ref AWS::NoValue
+
+  ApiService:
+    Type: AWS::ECS::Service
+    DependsOn: [Listener, NetworkReady]
+    Properties:
+      ServiceName: !Sub "${AWS::StackName}-api"
+      Cluster: !Ref Cluster
+      LaunchType: FARGATE
+      DesiredCount: !Ref DesiredCount
+      TaskDefinition: !Ref ApiTaskDefinition
+      HealthCheckGracePeriodSeconds: 60
+      DeploymentConfiguration:
+        MinimumHealthyPercent: 100
+        MaximumPercent: 200
+        DeploymentCircuitBreaker: {Enable: true, Rollback: true}
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: !Ref AssignPublicIp
+          Subnets: !If [CreateVpc, [!Ref PublicSubnetA, !Ref PublicSubnetB], !Ref SubnetIds]
+          SecurityGroups: [!Ref TaskSecurityGroup]
+      LoadBalancers:
+        - ContainerName: memory-api
+          ContainerPort: 8000
+          TargetGroupArn: !Ref TargetGroup
+
+  WorkerService:
+    Type: AWS::ECS::Service
+    DependsOn: NetworkReady
+    Properties:
+      ServiceName: !Sub "${AWS::StackName}-worker"
+      Cluster: !Ref Cluster
+      LaunchType: FARGATE
+      DesiredCount: !If [ImageReady, !Ref WorkerDesiredCount, 0]
+      TaskDefinition: !Ref WorkerTaskDefinition
+      DeploymentConfiguration:
+        MinimumHealthyPercent: 0
+        MaximumPercent: 200
+        DeploymentCircuitBreaker: {Enable: true, Rollback: true}
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: !Ref AssignPublicIp
+          Subnets: !If [CreateVpc, [!Ref PublicSubnetA, !Ref PublicSubnetB], !Ref SubnetIds]
+          SecurityGroups: [!Ref TaskSecurityGroup]
+
+Outputs:
+  VpcId:
+    Value: !If [CreateVpc, !Ref Vpc, !Ref VpcId]
+  ApiUrl:
+    Value: !Sub
+      - "${Scheme}://${LoadBalancer.DNSName}"
+      - Scheme: !If [UseHttps, https, http]
+    Description: REST API 根地址 (MemoryServiceClient 的 base_url)
+  McpUrl:
+    Value: !Sub
+      - "${Scheme}://${LoadBalancer.DNSName}/mcp"
+      - Scheme: !If [UseHttps, https, http]
+    Description: MCP 端点 (McpEnabled=true 时可用)
+  HealthUrl:
+    Value: !Sub
+      - "${Scheme}://${LoadBalancer.DNSName}/health"
+      - Scheme: !If [UseHttps, https, http]
+  RepositoryUri:
+    Value: !GetAtt Repository.RepositoryUri
+  SourceBucketName:
+    Value: !Ref SourceBucket
+  BuildProjectName:
+    Value: !Ref BuildProject
+  TaskSecurityGroupId:
+    Value: !Ref TaskSecurityGroup
+  LogGroupName:
+    Value: !Ref LogGroup
+  AuthMode:
+    Value: !Ref AuthMode
+  ApiTokenParameter:
+    Condition: UseTokenAuth
+    Value: !Ref ApiTokenParameter
+    Description: token 模式的共享 bearer token 所在 SSM 参数
+  VectorStore:
+    Value: !Ref VectorStore
+  VectorBucketName:
+    Condition: UseS3Vectors
+    Value: !Sub "${AWS::StackName}-vectors-${AWS::AccountId}"
+  EventQueueUrl:
+    Value: !Ref EventQueue
+  DeadLetterQueueUrl:
+    Value: !Ref DeadLetterQueue

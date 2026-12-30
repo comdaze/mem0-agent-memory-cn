@@ -1,0 +1,15 @@
+# 记忆服务镜像 (Dockerfile.memory) 的依赖: REST API + Worker + MCP。
+# 不含 Strands / FastAPI / OpenSearch, 这些只在 Agent 侧或本地示例里用 (requirements.txt)。
+# mem0ai 固定版本: memory/bedrock_converse.py 依赖它的内部实现, 升级前要跑测试。
+
+mem0ai==2.2.1
+boto3>=1.40.0                    # SQS / S3 Vectors / Bedrock (含 Bearer key 认证)
+psycopg[binary,pool]>=3.1.0      # 仅 VectorStore=pgvector 时用到
+
+mcp>=1.12.0,<2.0.0               # /mcp 工具 (自带 starlette)
+uvicorn[standard]>=0.29.0
+pyjwt[crypto]>=2.8.0,<3.0.0      # Keycloak / OIDC JWT
+
+pydantic>=2.5.0
+pydantic-settings>=2.1.0
+python-dotenv>=1.0.0

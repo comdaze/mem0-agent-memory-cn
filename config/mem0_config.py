@@ -135,8 +135,25 @@ def _build_opensearch_config() -> Dict[str, Any]:
     return {"provider": "opensearch", "config": vs_cfg}
 
 
+def _build_s3vectors_config() -> Dict[str, Any]:
+    if not settings.s3vectors_bucket:
+        raise ValueError("VECTOR_STORE_PROVIDER=s3_vectors 时必须设置 S3VECTORS_BUCKET")
+    return {
+        "provider": "s3_vectors",
+        "config": {
+            "vector_bucket_name": settings.s3vectors_bucket,
+            "collection_name": settings.s3vectors_index,
+            "embedding_model_dims": settings.embedder_dims,
+            "distance_metric": "cosine",
+            "region_name": settings.s3vectors_region or settings.aws_region,
+        },
+    }
+
+
 def build_mem0_vector_store_config() -> Dict[str, Any]:
     provider = settings.vector_store_provider
+    if provider == "s3_vectors":
+        return _build_s3vectors_config()
     if provider == "pgvector":
         return _build_pgvector_config()
     if provider == "opensearch":

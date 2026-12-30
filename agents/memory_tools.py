@@ -90,6 +90,15 @@ def build_memory_tools(
         Returns:
             删除结果描述。
         """
+        # 只能删当前用户 (及当前 agent 维度) 自己的记忆: 先在本人的记忆里找到这条。
+        # memory_id 由模型传入, 不核对归属的话可以删掉任何人的记忆。
+        row = long_term.get(memory_id)
+        if (
+            not row
+            or row.get("user_id") != user_id
+            or (agent_id is not None and row.get("agent_id") != agent_id)
+        ):
+            return f"未找到你的记忆 {memory_id}"
         long_term.delete(memory_id=memory_id)
         return f"已删除记忆 {memory_id}"
 

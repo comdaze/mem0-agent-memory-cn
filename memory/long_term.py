@@ -24,6 +24,14 @@ from mem0 import Memory  # noqa: E402
 
 from config.mem0_config import build_mem0_config  # noqa: E402
 
+from .bedrock_converse import install as _install_bedrock_converse  # noqa: E402
+from .s3vectors_store import install as _install_s3vectors_fix  # noqa: E402
+
+# Bedrock 上的 DeepSeek / Qwen 等模型统一走 Converse API (见 bedrock_converse.py)
+_install_bedrock_converse()
+# S3 Vectors 多条件过滤改写成 $and (见 s3vectors_store.py)
+_install_s3vectors_fix()
+
 
 class LongTermMemory:
     """对 Mem0 SDK 的薄封装，绑定项目内的默认配置。"""
@@ -126,6 +134,10 @@ class LongTermMemory:
     # ------------------------------------------------------------------ #
     # 更新 / 删除
     # ------------------------------------------------------------------ #
+    def get(self, memory_id: str) -> Optional[Dict[str, Any]]:
+        """按 ID 取一条记忆 (含 user_id / agent_id), 不存在返回 None。"""
+        return self._memory.get(memory_id)
+
     def update(self, memory_id: str, data: str) -> Dict[str, Any]:
         return self._memory.update(memory_id=memory_id, data=data)
 

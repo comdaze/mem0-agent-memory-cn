@@ -1,6 +1,6 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Description: >
-  StrandsAgent-Mem0 完整基础设施 (跨分区可移植: AWS 中国区 或 海外区)。
+  mem0-agent-memory-cn 完整基础设施 (跨分区可移植: AWS 中国区 或 海外区)。
 
   两种模式:
     - CreateNewVpc=true  (默认): CFN 自动新建 VPC + IGW + 2 个 public subnet + 路由

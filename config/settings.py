@@ -20,7 +20,7 @@ EmbedderProvider = Literal[
     "qwen", "zhipu", "openai_compatible", "openai", "bedrock"
 ]
 
-VectorStoreProvider = Literal["pgvector", "opensearch"]
+VectorStoreProvider = Literal["s3_vectors", "pgvector", "opensearch"]
 OpenSearchAuthType = Literal["basic", "aws_iam"]
 SessionBackend = Literal["s3", "file"]
 
@@ -65,7 +65,14 @@ class Settings(BaseSettings):
     conversation_window_size: int = 20
 
     # ---------- 长期记忆 (向量库) ----------
+    # s3_vectors: 按用量计费, 无闲时成本 (中国区宁夏 / 北京可用)
+    # pgvector:   Aurora PostgreSQL, 支持 mem0 的 BM25 混合检索, 适合大用量
     vector_store_provider: VectorStoreProvider = "pgvector"
+
+    # S3 Vectors
+    s3vectors_bucket: str = ""
+    s3vectors_index: str = "memories"
+    s3vectors_region: str = ""          # 留空用 aws_region
 
     # pgvector / Aurora PostgreSQL
     pgvector_host: str = "localhost"
