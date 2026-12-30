@@ -28,19 +28,134 @@
 
 ## 架构
 
-```
-Agent (Strands, AgentCore Runtime)
-  └─ MemoryHook ── Bearer <用户 JWT> ──► ALB ──► Memory API (ECS Fargate)
-        每轮前  POST /v1/retrieve ─────────────► mem0.search ──► S3 Vectors
-        每轮后  POST /v1/events ──► SQS FIFO ──► Worker (ECS) ──► mem0.add ──► LLM 抽取 ──► S3 Vectors
-        用户主动 MCP /mcp remember / recall / forget ──► 同一服务, 同一队列
-                                     │
-                      LLM / Embedding: DeepSeek, 通义 ... 或 Bedrock (跨境)
+### 部署架构
+
+一个 CloudFormation 栈 (`memory-service.yaml`) 建出下图中"记忆服务"框里的全部资源; Keycloak 是独立项目 `keycloak-aws-cn`, 可部署在同一个 VPC。
+
+```mermaid
+flowchart LR
+    subgraph Client["调用方"]
+        Agent["Agent<br/>AgentCore Runtime<br/>或任意应用"]
+    end
+
+    subgraph VPC["VPC (模板自建 10.98.0.0/16, 或复用已有 VPC)"]
+        direction LR
+        subgraph Public["公有子网 x2"]
+            ALB["ALB<br/>HTTP 80 / HTTPS 443"]
+            subgraph ECS["ECS Fargate"]
+                API["API 服务<br/>REST /v1/* + MCP /mcp<br/>鉴权: JWT / token"]
+                Worker["Worker 服务<br/>mem0.add 抽取事实"]
+            end
+            NAT["NAT 网关<br/>(可选 CREATE_NAT)"]
+        end
+        subgraph Private["私有子网 x2 (可选)"]
+            RT["VPC 模式的<br/>AgentCore Runtime"]
+        end
+        S3EP["S3 网关终端节点<br/>(可选)"]
+    end
+
+    subgraph Managed["托管服务 (中国区)"]
+        SQS[("SQS FIFO<br/>+ 死信队列")]
+        S3V[("S3 Vectors<br/>向量桶 / 索引")]
+        SSM[("SSM 参数<br/>模型 key / token")]
+        CW["CloudWatch<br/>日志 / 告警"]
+        Build["CodeBuild → ECR<br/>构建服务镜像"]
+    end
+
+    subgraph IdP["身份 (可选)"]
+        KC["Keycloak<br/>keycloak-aws-cn"]
+    end
+
+    subgraph Models["模型"]
+        LLM["LLM / Embedding<br/>DeepSeek · 通义 · 智谱 · 硅基流动<br/>自建 OpenAI 兼容接口<br/>或海外 Bedrock (跨境)"]
+    end
+
+    Agent -->|"Bearer 用户 JWT"| ALB
+    RT -->|"经 NAT"| ALB
+    ALB --> API
+    API -->|"检索 mem0.search"| S3V
+    API -->|"写入事件"| SQS
+    SQS --> Worker
+    Worker -->|"写入记忆"| S3V
+    API -. "验签 JWKS" .-> KC
+    API --> LLM
+    Worker --> LLM
+    API -. secrets .-> SSM
+    Worker -. secrets .-> SSM
+    API -.-> CW
+    Worker -.-> CW
+    Build -. 镜像 .-> ECS
+    RT --> NAT
+    RT --> S3EP
 ```
 
+| 组件 | 作用 |
+|------|------|
+| ALB | 唯一入口, 安全组只放行 `ALLOWED_CIDR` (和 NAT 的公网 IP) |
+| API 服务 | 鉴权、检索 (同步)、把写入请求放进队列、MCP 工具 |
+| SQS FIFO | 同一用户的事件按顺序处理, `event_id` 去重, 失败 5 次进死信队列并告警 |
+| Worker 服务 | 调 LLM 抽取事实, 去重合并, 写入向量库 |
+| S3 Vectors | 长期记忆向量库, 按用量计费 (可换成 Aurora pgvector) |
+| SSM 参数 | 模型 key、共享 token, 由任务定义注入, 不进镜像 |
+| CodeBuild / ECR | 部署时从源码构建镜像, 本机不需要 Docker |
+| NAT / 私有子网 (可选) | 给 VPC 模式的 AgentCore Runtime 出公网 (海外 Bedrock、本服务) |
+
 - 抽取慢 (调 LLM, 几秒) 所以走队列, 不阻塞对话; 检索快, 同步返回。
-- 同一用户的事件按顺序处理 (`MessageGroupId=user_id`), `event_id` 去重; 失败重试 5 次后进死信队列, 并触发告警。
-- 记忆服务出错时 Hook 只记日志, 对话照常进行。
+- 记忆服务出错时 Agent 侧的 Hook 只记日志, 对话照常进行。
+
+## 示例场景: 风电场运维助手
+
+**场景**: 某风电企业在宁夏区用 AgentCore Runtime 部署了一个运维助手 Agent, 员工通过企业 Keycloak 登录后使用。员工希望助手"记得我": 下次换个会话、换台设备, 也不用重复介绍自己; 同时员工之间的信息不能串。
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor Alice as 张三 (alice)
+    participant KC as Keycloak
+    participant RT as AgentCore Runtime<br/>示例 Agent
+    participant MEM as 记忆服务 API
+    participant Q as SQS + Worker
+    participant V as S3 Vectors
+
+    Alice->>KC: 登录
+    KC-->>Alice: access token (sub = alice 的 ID)
+
+    Note over Alice,V: 会话 1: 自我介绍
+    Alice->>RT: "我叫张三, 不吃香菜, 每周三下午值班"<br/>(IAM 调用 + 自定义请求头带 token)
+    RT->>MEM: POST /v1/retrieve (Bearer token)
+    MEM->>MEM: 验签 JWT, user = sub
+    MEM->>V: 按 alice 检索
+    V-->>MEM: 无记录
+    RT-->>Alice: "你好张三, 记住了"
+    RT->>MEM: POST /v1/events (本轮问答)
+    MEM->>Q: 入队 (MessageGroupId = alice)
+    Q->>V: LLM 抽取 3 条事实后写入
+
+    Note over Alice,V: 会话 2: 新会话, 不再介绍自己
+    Alice->>RT: "推荐午饭, 注意忌口, 我哪天值班?"
+    RT->>MEM: POST /v1/retrieve
+    MEM->>V: 按 alice 检索
+    V-->>MEM: 不吃香菜 / 周三下午值班 / 运维工程师
+    RT->>RT: 记忆临时拼进 system prompt
+    RT-->>Alice: "推荐没有香菜的鱼香肉丝, 您周三下午值班"
+```
+
+**实测结果** (cn-northwest-1, 2026-12-30, Runtime VPC 模式):
+
+| 谁 | 问什么 | Agent 回答 |
+|----|--------|-----------|
+| 张三 (会话 1) | 我叫张三, 风电场运维工程师, 不吃香菜, 每周三下午值班 | 你好张三, 已记住你的信息 |
+| 张三 (新会话) | 推荐一道午饭, 注意忌口; 我哪天值班 | 推荐没有香菜的鱼香肉丝, 您每周三下午值班 |
+| 李四 bob (新会话) | 我哪天值班, 有什么忌口 | 我还不知道您的值班安排和忌口信息 |
+| 未登录 (无 token) | 我哪天值班 | 我还不知道您的值班安排 |
+
+几个关键点:
+1. **用户身份只来自 JWT**: Agent 不解析 token, 原样转给记忆服务; 记忆服务验签后取 `sub`。即使 Agent 代码或模型出错, 也读不到别人的记忆。
+2. **自动读写, 不靠模型决定**: `MemoryHook` 每轮前检索、每轮后写入, 和 AgentCore Memory 的 Strands 集成方式一致。
+3. **写入异步**: 抽取在 Worker 里做, 对话不等它; 约 5 秒后新会话即可检索到。
+4. **不编造**: 示例 Agent 的系统提示要求"没有依据时说不知道", 否则模型可能给没有记忆的用户编出排班。
+
+部署和调用步骤见 [examples/agentcore_runtime](examples/agentcore_runtime/README.md)。
 
 ## 目录结构
 
