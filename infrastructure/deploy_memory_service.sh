@@ -26,7 +26,9 @@
 #   MCP_ENABLED       默认 true (/mcp 提供 remember / recall / forget)
 #   LLM_PROVIDER      默认 deepseek (也可 qwen / zhipu / openai_compatible / bedrock)
 #   EMBEDDER_PROVIDER 默认 qwen (也可 zhipu / openai_compatible / bedrock)
-#   AUTH_MODE         默认 jwt (也可 token)
+#   AUTH_MODE         默认 jwt (也可 iam / iam+jwt / token)
+#   IAM_ALLOWED_PRINCIPALS  iam / iam+jwt 必填: 允许的角色 ARN, 逗号分隔, 支持 * 通配
+#   IAM_SERVER_ID     iam 模式的服务 ID, 默认栈名
 #   OIDC_ISSUER / OIDC_AUDIENCE / OIDC_ALLOWED_CLIENTS / OIDC_USER_CLAIM / OIDC_JWKS_URL
 #   VECTOR_STORE      默认 s3_vectors (也可 pgvector, 用 Infra 栈的 Aurora)
 #   EXTRA_PARAMS      追加给 cloudformation deploy 的 Key=Value 参数 (空格分隔)
@@ -54,6 +56,8 @@ BEDROCK_KEY_PARAM="${BEDROCK_KEY_PARAM:-mem0-agent-memory-bedrock-key}"
 LLM_PROVIDER="${LLM_PROVIDER:-deepseek}"
 EMBEDDER_PROVIDER="${EMBEDDER_PROVIDER:-qwen}"
 AUTH_MODE="${AUTH_MODE:-jwt}"
+IAM_ALLOWED_PRINCIPALS="${IAM_ALLOWED_PRINCIPALS:-}"
+IAM_SERVER_ID="${IAM_SERVER_ID:-}"
 VECTOR_STORE="${VECTOR_STORE:-s3_vectors}"
 # CodeBuild 构建镜像时用的 pip 源 (清华源在 CodeBuild 里不可用)
 PIP_INDEX_URL="${PIP_INDEX_URL:-https://repo.huaweicloud.com/repository/pypi/simple/}"
@@ -70,7 +74,10 @@ AWS=(aws --region "$REGION")
 log() { printf '[deploy_memory] %s\n' "$*"; }
 
 # ---------- 1. 检查鉴权配置与密钥参数 ----------
-if [[ "$AUTH_MODE" == jwt ]]; then
+if [[ "$AUTH_MODE" == iam || "$AUTH_MODE" == "iam+jwt" ]]; then
+  [[ -n "$IAM_ALLOWED_PRINCIPALS" ]] || { log "$AUTH_MODE 模式需要 IAM_ALLOWED_PRINCIPALS"; exit 1; }
+fi
+if [[ "$AUTH_MODE" == jwt || "$AUTH_MODE" == "iam+jwt" ]]; then
   [[ -n "$OIDC_ISSUER" ]] || { log "jwt 模式需要 OIDC_ISSUER"; exit 1; }
   [[ -n "$OIDC_AUDIENCE$OIDC_ALLOWED_CLIENTS" ]] || { log "jwt 模式需要 OIDC_AUDIENCE 或 OIDC_ALLOWED_CLIENTS"; exit 1; }
   if ! curl -fsS -m 5 "${OIDC_ISSUER%/}/.well-known/openid-configuration" >/dev/null 2>&1; then
@@ -137,6 +144,8 @@ deploy() {  # $1=DesiredCount $2=ImageTag
       WorkerDesiredCount="$WORKER_COUNT" \
       McpEnabled="$MCP_ENABLED" \
       AuthMode="$AUTH_MODE" \
+      IamAllowedPrincipals="$IAM_ALLOWED_PRINCIPALS" \
+      IamServerId="$IAM_SERVER_ID" \
       VectorStore="$VECTOR_STORE" \
       PipIndexUrl="$PIP_INDEX_URL" \
       OidcIssuer="$OIDC_ISSUER" \
@@ -209,7 +218,9 @@ log "等待健康检查: $HEALTH"
 for _ in $(seq 1 40); do
   if curl -fsS -m 5 -k "$HEALTH" >/dev/null 2>&1; then
     log "完成。REST API: $API_URL/v1/  MCP: $MCP_URL"
-    if [[ "$AUTH_MODE" == jwt ]]; then
+    if [[ "$AUTH_MODE" == iam || "$AUTH_MODE" == "iam+jwt" ]]; then
+      log "鉴权: $AUTH_MODE, 服务 ID $(out IamServerId), 允许的角色: $IAM_ALLOWED_PRINCIPALS"
+    elif [[ "$AUTH_MODE" == jwt ]]; then
       log "鉴权: 带 Keycloak access token (iss=$OIDC_ISSUER), 用户取自 claim $OIDC_USER_CLAIM"
     else
       log "鉴权: 共享 token 在 SSM 参数 $TOKEN_PARAM; 请求头需带 X-Mem0-User-Id"

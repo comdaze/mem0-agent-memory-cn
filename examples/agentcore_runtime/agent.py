@@ -8,8 +8,13 @@
 用户 JWT 由 Runtime 的请求头白名单透传进来; Agent 不解析也不信任它, 只原样转给记忆服务,
 由记忆服务验签并取出用户 ID。会话 ID 用 Runtime 的 runtimeSessionId。
 
+记忆服务是 iam / iam+jwt 模式时, Agent 还会用 Runtime 执行角色签名证明自己的身份;
+iam 模式下用户 ID 来自请求头 X-Amzn-Bedrock-AgentCore-Runtime-Custom-User-Id (由可信后端填写)。
+
 环境变量 (由 deploy.sh 设置):
   MEMORY_API_URL      记忆服务地址, 如 http://<alb>
+  MEMORY_AUTH_MODE    jwt (默认) | iam | iam+jwt, 与记忆服务一致
+  MEMORY_IAM_SERVER_ID  iam 类模式下记忆服务的服务 ID (栈输出 IamServerId)
   MODEL_ID            Agent 主模型, 默认 deepseek.v3-v1:0
   BEDROCK_REGION      默认 us-west-2
   BEDROCK_KEY_PARAM   存 Bedrock API key 的 SSM 参数名 (跨境调用海外 Bedrock 时用)
@@ -31,6 +36,8 @@ log = logging.getLogger("demo-agent")
 logging.basicConfig(level=logging.INFO)
 
 USER_TOKEN_HEADER = "X-Amzn-Bedrock-AgentCore-Runtime-Custom-User-Token"
+USER_ID_HEADER = "X-Amzn-Bedrock-AgentCore-Runtime-Custom-User-Id"
+AUTH_MODE = os.environ.get("MEMORY_AUTH_MODE", "jwt")
 SYSTEM_PROMPT = (
     "你是一个贴心的中文助手。回答简洁。"
     "如果系统提示里有关于当前用户的长期记忆, 在相关时自然地用上。"
@@ -70,24 +77,37 @@ def invoke(payload, context):
     if not prompt:
         return {"error": "payload 需要 prompt 字段"}
     user_token = _header(context, USER_TOKEN_HEADER)
+    user_id = _header(context, USER_ID_HEADER)
     session_id = getattr(context, "session_id", None)
 
-    hooks = []
-    if user_token:
-        client = MemoryServiceClient(
-            base_url=os.environ["MEMORY_API_URL"],
-            token=user_token,
-            agent_id="demo-agent",
-            timeout=10,
-        )
-        hooks.append(MemoryHook(client, session_id=session_id, top_k=5))
-    else:
-        log.warning("请求没有用户 token, 本轮不使用记忆")
+    client = _memory_client(user_token, user_id)
+    hooks = [MemoryHook(client, session_id=session_id, top_k=5)] if client else []
+    if not client:
+        log.warning("请求缺少用户身份 (mode=%s), 本轮不使用记忆", AUTH_MODE)
 
     agent = Agent(model=MODEL, system_prompt=SYSTEM_PROMPT, hooks=hooks, callback_handler=None)
     result = agent(prompt)
     text = "".join(b.get("text", "") for b in result.message.get("content", []) if isinstance(b, dict))
-    return {"answer": text, "memory": bool(user_token), "session_id": session_id}
+    return {"answer": text, "memory": bool(client), "session_id": session_id, "auth_mode": AUTH_MODE}
+
+
+def _memory_client(user_token, user_id):
+    """按记忆服务的鉴权模式构造客户端; 缺少该模式需要的用户身份时返回 None (不用记忆)。
+
+    jwt      用户 JWT 原样转发, 记忆服务验签后取 sub
+    iam      用 Runtime 执行角色签名证明身份, 用户 ID 由调用方 (可信后端) 在请求头给
+    iam+jwt  两样都带
+    """
+    common = dict(base_url=os.environ["MEMORY_API_URL"], agent_id="demo-agent", timeout=10)
+    iam = dict(iam_server_id=os.environ.get("MEMORY_IAM_SERVER_ID"),
+               aws_region=os.environ.get("SSM_REGION", "cn-northwest-1"))
+    if AUTH_MODE == "jwt":
+        return MemoryServiceClient(token=user_token, **common) if user_token else None
+    if AUTH_MODE == "iam":
+        return MemoryServiceClient(user_id=user_id, **iam, **common) if user_id else None
+    if AUTH_MODE == "iam+jwt":
+        return MemoryServiceClient(token=user_token, **iam, **common) if user_token else None
+    raise ValueError(f"未知的 MEMORY_AUTH_MODE: {AUTH_MODE}")
 
 
 if __name__ == "__main__":

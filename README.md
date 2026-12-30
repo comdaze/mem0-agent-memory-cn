@@ -21,7 +21,7 @@
 | 删除 | `DeleteMemoryRecord` | `DELETE /v1/memories/{id}` (只能删本人的) |
 | 用户维度 | `actorId` (调用方传) | `user_id` (取自 JWT, 或受信请求头) |
 | Agent 维度 | namespace | `X-Mem0-Agent-Id` |
-| 鉴权 | IAM SigV4 | JWT (Keycloak) / 共享 token; IAM 模式规划中 |
+| 鉴权 | 只有 IAM SigV4 | `iam` (同 AgentCore Memory) / `jwt` (Keycloak) / `iam+jwt`, 部署时选 |
 | Strands 集成 | `AgentCoreMemorySessionManager` | `MemoryHook` (每轮自动检索 + 写入) |
 | 短期记忆 (原始事件回放) | `ListEvents` | 由 Agent 侧 Strands SessionManager 存 S3; 服务端暂无 ListEvents |
 | 工具调用 | — | 可选 MCP `/mcp` (`remember` / `recall` / `forget`) |
@@ -248,7 +248,9 @@ python scripts/smoke_test.py --stack mem0-agent-memory --region cn-northwest-1
 | `LLM_PROVIDER` / `EMBEDDER_PROVIDER` | `deepseek` / `qwen` | 也可 `zhipu` / `siliconflow` / `openai_compatible` / `bedrock`, 见"模型适配" |
 | `LLM_KEY_PARAM` / `EMB_KEY_PARAM` / `BEDROCK_KEY_PARAM` | `mem0-agent-memory-*-key` | 存模型 key 的 SSM 参数名 |
 | `VECTOR_STORE` | `s3_vectors` | `pgvector` 时还要 `PG_HOST` (以及可选 `PG_PORT` / `PG_DATABASE` / `DB_SG_ID`), 密码放 SSM `mem0-agent-memory-db-password` |
-| `AUTH_MODE` | `jwt` | `token` 为共享密钥模式 |
+| `AUTH_MODE` | `jwt` | `jwt` / `iam` / `iam+jwt` / `token`, 见"身份与用户隔离" |
+| `IAM_ALLOWED_PRINCIPALS` | 空 | `iam` / `iam+jwt` 必填: 允许的角色 ARN, 逗号分隔, 支持 `*` |
+| `IAM_SERVER_ID` | 栈名 | `iam` / `iam+jwt` 的服务 ID, 调用方签名要带上 |
 | `OIDC_ISSUER` | jwt 必填 | 须与 token 的 `iss` 完全一致; ECS 任务要能访问 |
 | `OIDC_AUDIENCE` / `OIDC_ALLOWED_CLIENTS` | 至少一个 | 期望的 `aud` / 允许的 `azp` |
 | `OIDC_USER_CLAIM` | `sub` | 用户 ID 所在 claim |
@@ -282,13 +284,35 @@ aws ecs update-service --region cn-northwest-1 --cluster mem0-agent-memory --ser
 
 ## 身份与用户隔离
 
-请求体和工具参数里的身份一律不信。`MEMORY_AUTH_MODE` 选模式:
+请求体和工具参数里的身份一律不信。部署时用 `AUTH_MODE` 选模式, 三种生产模式 + 一种测试模式:
 
-| 模式 | Bearer 内容 | 用户 ID 来源 | 适用 |
-|------|-------------|--------------|------|
-| `jwt` (默认) | 终端用户的 Keycloak access token | token 的 `sub` (可改 `OIDC_USER_CLAIM`) | 生产 |
-| `token` | 服务间共享密钥 (SSM `mem0-agent-memory-token`) | 请求头 `X-Mem0-User-Id` | 内网 / 测试 |
-| `iam` (规划中) | 预签名的 `sts:GetCallerIdentity` | 请求头, 调用方角色在白名单内才信 | 对标 AgentCore Memory 的 IAM 模式 |
+| 模式 | 验证谁 | 用户 ID 来源 | 要 IdP 吗 | 适用 |
+|------|--------|--------------|-----------|------|
+| `jwt` (默认) | 终端用户 (Keycloak JWT) | JWT 的 `sub` (可改 `OIDC_USER_CLAIM`) | 要 | 用户之间严格隔离 |
+| `iam` | 调用方的 IAM 角色 | 请求头 `X-Mem0-User-Id` (由调用方给) | 不要 | 照搬 AgentCore Memory 的用法 |
+| `iam+jwt` | IAM 角色 + 用户 JWT | JWT 的 `sub` | 要 | 最严格: 既限定哪个 Agent, 又限定哪个用户 |
+| `token` | 共享密钥 (SSM `mem0-agent-memory-token`) | 请求头 `X-Mem0-User-Id` | 不要 | 本地开发 / 测试 |
+
+**怎么选**: `iam` 模式和 AgentCore Memory 一样, 信任调用方给的用户 ID (相当于 `actorId`), 白名单里的角色可以读写任何用户的记忆; 要防止 Agent 代码出错或被利用时串用户, 用 `jwt` 或 `iam+jwt`。
+
+**iam 类模式怎么工作** (`memory_service/iam_auth.py`, 和 Vault / Kubernetes 的 AWS IAM 认证同一做法, 不需要 API Gateway):
+
+```
+调用方 (如 Runtime 执行角色) ── 用自己的凭据预签名 sts:GetCallerIdentity, 签名含 X-Mem0-Server-Id
+   └─ 请求头 X-Mem0-Iam-Auth ──► 记忆服务 ── 原样转发 ──► STS ── 返回调用方 ARN
+                                    └─ ARN 归一化成角色 ARN, 在 IAM_ALLOWED_PRINCIPALS 里才放行 (结果缓存 60 秒)
+```
+
+- 调用方的凭据不离开调用方; 记忆服务本身不需要 IAM 权限。
+- 只转发到 AWS 官方 STS 端点, 只接受 `GetCallerIdentity`; 签名必须包含本服务的 ID (栈输出 `IamServerId`), 给别的服务签的证明用不了。
+- 客户端: `MemoryServiceClient(base_url, iam_server_id=..., user_id=...)` (iam) 或再加 `token=用户JWT` (iam+jwt), 默认用当前进程的 AWS 凭据签名。
+
+```bash
+# iam 模式部署 (允许示例 Agent 的执行角色; 支持 * 通配)
+AUTH_MODE=iam IAM_ALLOWED_PRINCIPALS=arn:aws-cn:iam::<账号>:role/mem0-demo-agent-runtime-role \
+  ALLOWED_CIDR=... bash infrastructure/deploy_memory_service.sh
+# iam+jwt: 再加上 OIDC_ISSUER / OIDC_AUDIENCE 等 jwt 参数
+```
 
 jwt 模式用 IdP 的 JWKS 验签 (从 `{issuer}/.well-known/openid-configuration` 自动发现, 缓存 10 分钟), 校验 `iss`、`exp`、`aud`、`azp`, 只接受非对称算法 (拒绝 `none` / HS256)。token 无效 401, client 不在白名单 403, IdP 不可达 503。
 

@@ -4,10 +4,12 @@
     pip install boto3 httpx
     python scripts/smoke_test.py --stack mem0-agent-memory --region cn-northwest-1
 
-鉴权:
-  token 模式: 自动从栈输出找到 SSM 参数并读取共享 token (不打印)。
-  jwt 模式:   通过环境变量传两个不同用户的 access token:
-              MEMORY_TEST_JWT_A / MEMORY_TEST_JWT_B
+鉴权 (按栈输出 AuthMode 自动选):
+  token 模式:   自动从栈输出找到 SSM 参数并读取共享 token (不打印)。
+  jwt 模式:     通过环境变量传两个不同用户的 access token:
+                MEMORY_TEST_JWT_A / MEMORY_TEST_JWT_B
+  iam 模式:     用本机当前 AWS 凭据签名; 本机角色要在 IAM_ALLOWED_PRINCIPALS 里。
+  iam+jwt 模式: 以上两样都要。
 
 测试数据用随机用户 ID, 结束后自动删除。全部通过时退出码为 0。
 """
@@ -38,22 +40,34 @@ def main() -> int:
     run = uuid.uuid4().hex[:6]
     agent = "smoke-test"
 
+    users = {"A": f"smoke-a-{run}", "B": f"smoke-b-{run}"}
+    iam_proof = None
+    if mode in ("iam", "iam+jwt"):
+        # 用本机当前 AWS 凭据签名; 本机角色要在 IAM_ALLOWED_PRINCIPALS 里
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+        from memory_service.iam_auth import IAM_HEADER, build_iam_proof
+
+        iam_proof = {IAM_HEADER: build_iam_proof(outs["IamServerId"], args.region)}
+    if mode in ("jwt", "iam+jwt"):
+        toks = {"A": os.environ.get("MEMORY_TEST_JWT_A"), "B": os.environ.get("MEMORY_TEST_JWT_B")}
+        if not all(toks.values()):
+            print(f"{mode} 模式需要环境变量 MEMORY_TEST_JWT_A / MEMORY_TEST_JWT_B (两个不同用户的 access token)")
+            return 2
     if mode == "token":
         shared = boto3.client("ssm", region_name=args.region).get_parameter(
             Name=outs["ApiTokenParameter"], WithDecryption=True)["Parameter"]["Value"]
-        users = {"A": f"smoke-a-{run}", "B": f"smoke-b-{run}"}
 
-        def H(who):
-            return {"Authorization": f"Bearer {shared}", "X-Mem0-User-Id": users[who],
-                    "X-Mem0-Agent-Id": agent}
-    else:
-        toks = {"A": os.environ.get("MEMORY_TEST_JWT_A"), "B": os.environ.get("MEMORY_TEST_JWT_B")}
-        if not all(toks.values()):
-            print("jwt 模式需要环境变量 MEMORY_TEST_JWT_A / MEMORY_TEST_JWT_B (两个不同用户的 access token)")
-            return 2
-
-        def H(who):
-            return {"Authorization": f"Bearer {toks[who]}", "X-Mem0-Agent-Id": agent}
+    def H(who):
+        h = {"X-Mem0-Agent-Id": agent}
+        if mode == "token":
+            h.update({"Authorization": f"Bearer {shared}", "X-Mem0-User-Id": users[who]})
+        elif mode == "iam":
+            h.update({**iam_proof, "X-Mem0-User-Id": users[who]})
+        elif mode == "iam+jwt":
+            h.update({**iam_proof, "Authorization": f"Bearer {toks[who]}"})
+        else:  # jwt
+            h["Authorization"] = f"Bearer {toks[who]}"
+        return h
 
     c = httpx.Client(base_url=base, timeout=60)
     results = []

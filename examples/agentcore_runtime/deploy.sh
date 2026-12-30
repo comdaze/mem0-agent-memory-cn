@@ -29,6 +29,7 @@ BEDROCK_KEY_PARAM="${BEDROCK_KEY_PARAM:-mem0-agent-memory-bedrock-key}"
 NETWORK_MODE="${NETWORK_MODE:-PUBLIC}"
 PIP_INDEX_URL="${PIP_INDEX_URL:-https://repo.huaweicloud.com/repository/pypi/simple/}"
 HEADER="X-Amzn-Bedrock-AgentCore-Runtime-Custom-User-Token"
+USER_ID_HEADER="X-Amzn-Bedrock-AgentCore-Runtime-Custom-User-Id"
 
 AWS=(aws --region "$REGION")
 log() { printf '[deploy_agent] %s\n' "$*"; }
@@ -40,11 +41,15 @@ SLUG=$(echo "$AGENT_NAME" | tr '_' '-' | tr '[:upper:]' '[:lower:]')
 BUCKET="${SLUG}-code-${ACCOUNT}-${REGION}"
 ROLE="${SLUG}-runtime-role"
 
-if [[ -z "${MEMORY_API_URL:-}" ]]; then
-  MEMORY_API_URL=$("${AWS[@]}" cloudformation describe-stacks --stack-name "$MEMORY_STACK" \
-    --query "Stacks[0].Outputs[?OutputKey=='ApiUrl'].OutputValue" --output text)
-fi
-log "记忆服务: $MEMORY_API_URL"
+mem_out() {
+  "${AWS[@]}" cloudformation describe-stacks --stack-name "$MEMORY_STACK" \
+    --query "Stacks[0].Outputs[?OutputKey=='$1'].OutputValue" --output text
+}
+MEMORY_API_URL="${MEMORY_API_URL:-$(mem_out ApiUrl)}"
+# 和记忆服务的鉴权模式保持一致 (jwt / iam / iam+jwt)
+MEMORY_AUTH_MODE="${MEMORY_AUTH_MODE:-$(mem_out AuthMode)}"
+MEMORY_IAM_SERVER_ID="${MEMORY_IAM_SERVER_ID:-$(mem_out IamServerId)}"
+log "记忆服务: $MEMORY_API_URL (鉴权 $MEMORY_AUTH_MODE)"
 
 # ---------- 1. 打包代码 + arm64 依赖 ----------
 WORK="$(mktemp -d)"; trap 'rm -rf "$WORK"' EXIT
@@ -58,7 +63,8 @@ else
     --implementation cp --only-binary=:all: --index-url "$PIP_INDEX_URL" -r "$HERE/requirements.txt"
 fi
 cp "$HERE/agent.py" "$PKG/"
-cp "$ROOT/memory_service/__init__.py" "$ROOT/memory_service/client.py" "$PKG/memory_service/"
+cp "$ROOT/memory_service/__init__.py" "$ROOT/memory_service/client.py" "$ROOT/memory_service/iam_auth.py" \
+  "$PKG/memory_service/"
 ( cd "$PKG" && python3 - "$WORK/agent.zip" <<'PY'
 import os, sys, zipfile
 with zipfile.ZipFile(sys.argv[1], "w", zipfile.ZIP_DEFLATED) as z:
@@ -111,8 +117,8 @@ else
   NET='{"networkMode":"PUBLIC"}'
 fi
 ARTIFACT="{\"codeConfiguration\":{\"code\":{\"s3\":{\"bucket\":\"$BUCKET\",\"prefix\":\"$KEY\"}},\"runtime\":\"PYTHON_3_12\",\"entryPoint\":[\"agent.py\"]}}"
-ENVV="{\"MEMORY_API_URL\":\"$MEMORY_API_URL\",\"MODEL_ID\":\"$MODEL_ID\",\"BEDROCK_REGION\":\"$BEDROCK_REGION\",\"BEDROCK_KEY_PARAM\":\"$BEDROCK_KEY_PARAM\",\"SSM_REGION\":\"$REGION\"}"
-HDRS="{\"requestHeaderAllowlist\":[\"$HEADER\"]}"
+ENVV="{\"MEMORY_API_URL\":\"$MEMORY_API_URL\",\"MEMORY_AUTH_MODE\":\"$MEMORY_AUTH_MODE\",\"MEMORY_IAM_SERVER_ID\":\"$MEMORY_IAM_SERVER_ID\",\"MODEL_ID\":\"$MODEL_ID\",\"BEDROCK_REGION\":\"$BEDROCK_REGION\",\"BEDROCK_KEY_PARAM\":\"$BEDROCK_KEY_PARAM\",\"SSM_REGION\":\"$REGION\"}"
+HDRS="{\"requestHeaderAllowlist\":[\"$HEADER\",\"$USER_ID_HEADER\"]}"
 
 RID=$("${AWS[@]}" bedrock-agentcore-control list-agent-runtimes \
   --query "agentRuntimes[?agentRuntimeName=='$AGENT_NAME'].agentRuntimeId | [0]" --output text)
@@ -138,4 +144,5 @@ done
 ARN=$("${AWS[@]}" bedrock-agentcore-control get-agent-runtime --agent-runtime-id "$RID" --query agentRuntimeArn --output text)
 log "完成。状态 $ST"
 log "Runtime ARN: $ARN"
+log "执行角色: $ROLE_ARN  (记忆服务用 iam / iam+jwt 模式时, 把它加进 IAM_ALLOWED_PRINCIPALS)"
 log "调用: python examples/agentcore_runtime/invoke.py --arn $ARN --prompt '...' (用户 JWT 放在环境变量 USER_TOKEN)"

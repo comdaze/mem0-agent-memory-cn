@@ -11,22 +11,35 @@
                     每轮前 /v1/retrieve, 每轮后 /v1/events
 ```
 
-Agent 不解析也不信任用户 JWT, 只原样转给记忆服务, 由记忆服务验签。没有 token 时 Agent 照常回答, 但不读写记忆。
+Agent 不解析也不信任用户 JWT, 只原样转给记忆服务, 由记忆服务验签。没有用户身份时 Agent 照常回答, 但不读写记忆。
 
-## 实测结果 (cn-northwest-1, 2026-12-30)
+## 三种鉴权模式
 
-| 检查 | 结果 |
-|------|------|
-| alice 说"我叫张三...不吃香菜, 每周三下午值班" | 记忆服务抽出 3 条事实 |
-| alice 开新会话问"推荐午饭, 注意忌口; 我哪天值班" | "推荐没有香菜的土豆烧鸡块, 您周三下午值班" |
-| bob 开新会话问同样的问题 | "我目前还不知道您的值班安排和忌口信息" |
-| 不带 token 调用 | "我还不知道您的值班安排" |
+Agent 跟随记忆服务的 `AUTH_MODE` (deploy.sh 自动读栈输出), 代码不用改:
 
-每轮调用约 4~5 秒。
+| 记忆服务模式 | 调用方要传 | Agent 发给记忆服务 |
+|--------------|-----------|--------------------|
+| `jwt` | 请求头 `...-Custom-User-Token: <用户 JWT>` | `Bearer <用户 JWT>` |
+| `iam` | 请求头 `...-Custom-User-Id: <用户 ID>` (调用方须是可信后端) | 执行角色签名的 IAM 证明 + `X-Mem0-User-Id` |
+| `iam+jwt` | 请求头 `...-Custom-User-Token: <用户 JWT>` | IAM 证明 + `Bearer <用户 JWT>` |
+
+`iam` / `iam+jwt` 模式下, 记忆服务的 `IAM_ALLOWED_PRINCIPALS` 要包含 Agent 的执行角色 (deploy.sh 结束时会打印它的 ARN)。
+
+## 实测结果 (cn-northwest-1, 2026-12-30, Runtime VPC 模式)
+
+| 检查 | `jwt` | `iam` | `iam+jwt` |
+|------|-------|-------|-----------|
+| alice 自我介绍后, 记忆服务抽出事实 | 通过 | 通过 | 通过 |
+| alice 新会话记得"不吃香菜、周三下午值班" | 通过 | 通过 | 通过 |
+| bob 新会话看不到 alice 的记忆 | 通过 | 通过 | 通过 |
+| 不带用户身份时不用记忆 | 通过 | 通过 | 通过 |
+| 记忆服务冒烟测试 (scripts/smoke_test.py) | 10/10 | 10/10 | 10/10 |
+
+示例对话: alice 新会话问"推荐午饭, 注意忌口, 我哪天值班", Agent 答"推荐没有香菜的番茄炒蛋, 你每周三下午在风电场值班"; bob 问同样的问题, Agent 答"我目前没有关于您值班安排和忌口的信息"。`iam+jwt` 模式下只带 JWT、不带 IAM 证明的请求返回 401。每轮调用约 5 秒。
 
 ## 部署
 
-前置: 记忆服务已用 jwt 模式部署 (见主 README); Bedrock key 在 SSM `mem0-agent-memory-bedrock-key`; 本机有 aws CLI v2、python3, 以及 `uv` 或 `pip`。
+前置: 记忆服务已部署 (`jwt` / `iam` / `iam+jwt` 任一, 见主 README); Bedrock key 在 SSM `mem0-agent-memory-bedrock-key`; 本机有 aws CLI v2、python3, 以及 `uv` 或 `pip`。
 
 ```bash
 bash examples/agentcore_runtime/deploy.sh
@@ -72,9 +85,12 @@ USER_TOKEN=<用户 access token> python examples/agentcore_runtime/invoke.py \
   --arn <Runtime ARN> --prompt "我不吃香菜, 每周三下午值班"
 USER_TOKEN=<同一用户的 token> python examples/agentcore_runtime/invoke.py \
   --arn <Runtime ARN> --prompt "推荐一道午饭, 注意我的忌口"     # 新会话, 也能记住
+
+# iam 模式: 不需要 JWT, 由调用方 (可信后端) 直接给用户 ID
+python examples/agentcore_runtime/invoke.py --arn <Runtime ARN> --user-id alice --prompt "..."
 ```
 
-`invoke.py` 用调用方自己的 IAM 身份签名, 把用户 JWT 放进自定义请求头 `X-Amzn-Bedrock-AgentCore-Runtime-Custom-User-Token`。
+`invoke.py` 用调用方自己的 IAM 身份签名, 把用户 JWT 放进自定义请求头 `X-Amzn-Bedrock-AgentCore-Runtime-Custom-User-Token` (或把用户 ID 放进 `...-Custom-User-Id`)。
 
 ## 以后有备案域名 + HTTPS 时
 

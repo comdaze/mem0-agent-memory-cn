@@ -128,8 +128,18 @@ Parameters:
   AuthMode:
     Type: String
     Default: jwt
-    AllowedValues: [jwt, token]
-    Description: jwt = 验终端用户 access token (企业推荐); token = 共享密钥 + X-Mem0-User-Id 头 (仅内网/测试)
+    AllowedValues: [jwt, iam, "iam+jwt", token]
+    Description: >
+      jwt = 验终端用户 access token; iam = 验调用方 IAM 角色 (对标 AgentCore Memory),
+      用户 ID 由调用方给; iam+jwt = 两者都验, 用户取自 JWT; token = 共享密钥 (仅测试)
+  IamAllowedPrincipals:
+    Type: String
+    Default: ""
+    Description: iam / iam+jwt 模式允许的角色 ARN, 逗号分隔, 支持 * 通配, 如 arn:aws-cn:iam::<账号>:role/my-agent-*
+  IamServerId:
+    Type: String
+    Default: ""
+    Description: iam / iam+jwt 模式的服务 ID, 调用方签名时必须带上; 留空用栈名
   OidcIssuer:
     Type: String
     Default: ""
@@ -224,8 +234,13 @@ Rules:
     Assertions:
       - Assert: !Not [!Equals [!Ref PgHost, ""]]
         AssertDescription: VectorStore=pgvector 时必须填 PgHost
+  IamNeedsPrincipals:
+    RuleCondition: !Or [!Equals [!Ref AuthMode, iam], !Equals [!Ref AuthMode, "iam+jwt"]]
+    Assertions:
+      - Assert: !Not [!Equals [!Ref IamAllowedPrincipals, ""]]
+        AssertDescription: iam / iam+jwt 模式必须填 IamAllowedPrincipals
   JwtNeedsIssuer:
-    RuleCondition: !Equals [!Ref AuthMode, jwt]
+    RuleCondition: !Or [!Equals [!Ref AuthMode, jwt], !Equals [!Ref AuthMode, "iam+jwt"]]
     Assertions:
       - Assert: !Not [!Equals [!Ref OidcIssuer, ""]]
         AssertDescription: AuthMode=jwt 时必须填 OidcIssuer
@@ -242,6 +257,7 @@ Conditions:
   # 首次建栈 (DesiredCount=0, 镜像还没构建) 时 worker 也不起
   ImageReady: !Not [!Equals [!Ref DesiredCount, 0]]
   UseTokenAuth: !Equals [!Ref AuthMode, token]
+  HasIamServerId: !Not [!Equals [!Ref IamServerId, ""]]
   EmbedderSendDimsAuto: !Equals [!Ref EmbedderSendDimensions, auto]
   UseS3Vectors: !Equals [!Ref VectorStore, s3_vectors]
   UsePgvector: !Equals [!Ref VectorStore, pgvector]
@@ -852,6 +868,8 @@ Resources:
             - {Name: MEMORY_QUEUE_URL, Value: !Ref EventQueue}
             - {Name: MCP_ENABLED, Value: !Ref McpEnabled}
             - {Name: MEMORY_AUTH_MODE, Value: !Ref AuthMode}
+            - {Name: MEMORY_IAM_SERVER_ID, Value: !If [HasIamServerId, !Ref IamServerId, !Ref "AWS::StackName"]}
+            - {Name: MEMORY_IAM_ALLOWED_PRINCIPALS, Value: !Ref IamAllowedPrincipals}
             - {Name: OIDC_ISSUER, Value: !Ref OidcIssuer}
             - {Name: OIDC_AUDIENCE, Value: !Ref OidcAudience}
             - {Name: OIDC_ALLOWED_CLIENTS, Value: !Ref OidcAllowedClients}
@@ -1044,6 +1062,9 @@ Outputs:
     Value: !Ref LogGroup
   AuthMode:
     Value: !Ref AuthMode
+  IamServerId:
+    Value: !If [HasIamServerId, !Ref IamServerId, !Ref "AWS::StackName"]
+    Description: iam / iam+jwt 模式下, 调用方签名要带的 X-Mem0-Server-Id
   ApiTokenParameter:
     Condition: UseTokenAuth
     Value: !Ref ApiTokenParameter

@@ -32,23 +32,39 @@ import httpx
 log = logging.getLogger("memory-service.client")
 
 
-class _BearerAuth(httpx.Auth):
-    def __init__(self, provider: Callable[[], str]) -> None:
-        self.provider = provider
+class _Auth(httpx.Auth):
+    """每个请求现取凭据: Bearer (JWT / 共享 token) 和 / 或 IAM 证明。"""
+
+    def __init__(self, bearer: Optional[Callable[[], str]], iam: Optional[Callable[[], str]]) -> None:
+        self.bearer = bearer
+        self.iam = iam
 
     def auth_flow(self, request):
-        request.headers["Authorization"] = f"Bearer {self.provider()}"
+        if self.bearer:
+            request.headers["Authorization"] = f"Bearer {self.bearer()}"
+        if self.iam:
+            from .iam_auth import IAM_HEADER
+
+            request.headers[IAM_HEADER] = self.iam()
         yield request
 
 
 class MemoryServiceClient:
-    """记忆服务客户端。
+    """记忆服务客户端。按服务端的 MEMORY_AUTH_MODE 传参:
+
+    | 模式    | 传什么                                              |
+    | jwt     | token 或 token_provider (用户 JWT)                  |
+    | iam     | iam_server_id + user_id (用当前 AWS 凭据签名)       |
+    | iam+jwt | iam_server_id + token / token_provider (用户 JWT)   |
+    | token   | token (共享密钥) + user_id                          |
 
     Args:
-        token: 固定 bearer (token 模式的共享密钥, 或一次性的用户 JWT)。
-        token_provider: 每次请求调用一次取 bearer, 适合会过期的用户 JWT。
-            与 token 二选一。
-        user_id: 仅 token 模式需要; jwt 模式下服务忽略它, 用户取自 token。
+        token: 固定 bearer (共享密钥, 或一次性的用户 JWT)。
+        token_provider: 每次请求调用一次取 bearer, 适合会过期的用户 JWT。与 token 二选一。
+        user_id: iam / token 模式需要; jwt 类模式下服务忽略它, 用户取自 token。
+        iam_server_id: 记忆服务的 MEMORY_IAM_SERVER_ID; 给了就在每个请求带 IAM 证明。
+        aws_region: 签名用的 STS 区域, 默认取 AWS_REGION 环境变量或 cn-northwest-1。
+        aws_session: 可选 boto3 Session (默认用当前进程的凭据, 如 Runtime 执行角色)。
     """
 
     def __init__(
@@ -60,9 +76,23 @@ class MemoryServiceClient:
         timeout: float = 5.0,
         transport: Optional[httpx.BaseTransport] = None,
         token_provider: Optional[Callable[[], str]] = None,
+        iam_server_id: Optional[str] = None,
+        aws_region: Optional[str] = None,
+        aws_session: Any = None,
     ) -> None:
-        if (token is None) == (token_provider is None):
-            raise ValueError("token 和 token_provider 必须二选一")
+        if token is not None and token_provider is not None:
+            raise ValueError("token 和 token_provider 只能给一个")
+        bearer = token_provider or ((lambda: token) if token is not None else None)
+        iam = None
+        if iam_server_id:
+            import os
+
+            from .iam_auth import build_iam_proof
+
+            region = aws_region or os.environ.get("AWS_REGION") or "cn-northwest-1"
+            iam = lambda: build_iam_proof(iam_server_id, region, aws_session)  # noqa: E731
+        if bearer is None and iam is None:
+            raise ValueError("至少要给 token / token_provider 或 iam_server_id")
         headers = {}
         if user_id:
             headers["X-Mem0-User-Id"] = user_id
@@ -70,7 +100,7 @@ class MemoryServiceClient:
             headers["X-Mem0-Agent-Id"] = agent_id
         self._http = httpx.Client(
             base_url=base_url.rstrip("/"), headers=headers, timeout=timeout, transport=transport,
-            auth=_BearerAuth(token_provider or (lambda: token)),
+            auth=_Auth(bearer, iam),
         )
 
     def retrieve(self, query: str, limit: int = 5, threshold: Optional[float] = None) -> List[Dict[str, Any]]:

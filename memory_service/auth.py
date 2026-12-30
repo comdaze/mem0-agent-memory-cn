@@ -1,4 +1,15 @@
-"""ASGI 鉴权中间件。/health 免鉴权。两种模式:
+"""ASGI 鉴权中间件。/health 免鉴权。四种模式 (MEMORY_AUTH_MODE):
+
+| 模式    | 验证谁                 | 用户 ID 来源          |
+| jwt     | 终端用户 (OIDC JWT)    | JWT 的 sub            |
+| iam     | 调用方 IAM 角色        | 请求头 X-Mem0-User-Id |
+| iam+jwt | IAM 角色 + 用户 JWT    | JWT 的 sub            |
+| token   | 共享密钥 (开发/测试)   | 请求头 X-Mem0-User-Id |
+
+iam / iam+jwt 见 iam_auth.py: 调用方在 X-Mem0-Iam-Auth 头里放预签名的
+sts:GetCallerIdentity, 服务转给 STS 核对。相关环境变量:
+  MEMORY_IAM_SERVER_ID            本服务 ID, 调用方签名时必须带上 (防止证明被拿去冒用)
+  MEMORY_IAM_ALLOWED_PRINCIPALS   允许的角色 ARN, 逗号分隔, 支持 * 通配
 
 jwt (企业推荐, 配合 Keycloak 等 OIDC IdP)
     调用方把**终端用户的 access token** 原样放在 ``Authorization: Bearer``。
@@ -33,6 +44,7 @@ import urllib.request
 from typing import Any, Awaitable, Callable, Dict, Iterable, Optional, Protocol, Sequence
 
 from . import core
+from .iam_auth import IAM_HEADER, Caller, IamAuthError, IamVerifier
 
 log = logging.getLogger("memory-service.auth")
 ASGIApp = Callable[..., Awaitable[None]]
@@ -179,6 +191,75 @@ class JwtAuth:
         return core.Identity(user_id=user, agent_id=_agent_id(headers, self.agent_header))
 
 
+# --------------------------------------------------------------------------- #
+# iam / iam+jwt 模式
+# --------------------------------------------------------------------------- #
+def _iam_proof(headers: Dict[bytes, bytes]) -> Optional[str]:
+    v = headers.get(IAM_HEADER.lower().encode())
+    return v.decode("ascii", "replace").strip() if v else None
+
+
+async def _verify_iam(verifier: IamVerifier, headers: Dict[bytes, bytes]) -> Caller:
+    try:
+        return await verifier.verify(_iam_proof(headers))
+    except IamAuthError as exc:
+        raise AuthError(exc.status, exc.message) from exc
+
+
+class IamAuth:
+    """对标 AgentCore Memory: 只验证调用方的 IAM 角色, 用户 ID 由调用方在请求头里给。
+
+    白名单里的角色可以代表任何用户读写记忆 (与 AgentCore Memory 的 actorId 相同)。
+    """
+
+    def __init__(self, verifier: IamVerifier, user_header: str = "X-Mem0-User-Id",
+                 agent_header: str = "X-Mem0-Agent-Id") -> None:
+        self.verifier = verifier
+        self.user_header = user_header.lower().encode()
+        self.agent_header = agent_header.lower().encode()
+
+    async def authenticate(self, headers: Dict[bytes, bytes]) -> core.Identity:
+        await _verify_iam(self.verifier, headers)
+        user = headers.get(self.user_header, b"").decode("utf-8", "replace").strip()
+        if not core.valid_id(user):
+            raise AuthError(400, "missing or invalid user id header")
+        return core.Identity(user_id=user, agent_id=_agent_id(headers, self.agent_header))
+
+
+class IamJwtAuth:
+    """最严格: 调用方 IAM 角色在白名单里, 并且带有效的用户 JWT; 用户 ID 取自 JWT。"""
+
+    def __init__(self, verifier: IamVerifier, jwt_auth: JwtAuth) -> None:
+        self.verifier = verifier
+        self.jwt_auth = jwt_auth
+
+    async def authenticate(self, headers: Dict[bytes, bytes]) -> core.Identity:
+        await _verify_iam(self.verifier, headers)
+        return await self.jwt_auth.authenticate(headers)
+
+
+def _jwt_from_env(agent_header: str) -> JwtAuth:
+    verifier = JwtVerifier(
+        issuer=os.environ.get("OIDC_ISSUER", "").strip(),
+        audience=_split(os.environ.get("OIDC_AUDIENCE")),
+        jwks_url=os.environ.get("OIDC_JWKS_URL") or None,
+        leeway=int(os.environ.get("OIDC_LEEWAY", "30")),
+    )
+    return JwtAuth(
+        verifier,
+        user_claim=os.environ.get("OIDC_USER_CLAIM", "sub"),
+        allowed_clients=_split(os.environ.get("OIDC_ALLOWED_CLIENTS")),
+        agent_header=agent_header,
+    )
+
+
+def _iam_from_env() -> IamVerifier:
+    return IamVerifier(
+        server_id=os.environ.get("MEMORY_IAM_SERVER_ID", "").strip(),
+        allowed=_split(os.environ.get("MEMORY_IAM_ALLOWED_PRINCIPALS")),
+    )
+
+
 def authenticator_from_env(token: Optional[str] = None) -> Authenticator:
     """按环境变量构造鉴权器。显式传 token 时用 token 模式 (测试 / 兼容)。"""
     user_header = os.environ.get("MEMORY_USER_HEADER", "X-Mem0-User-Id")
@@ -189,18 +270,11 @@ def authenticator_from_env(token: Optional[str] = None) -> Authenticator:
     if not mode:
         mode = "jwt" if os.environ.get("OIDC_ISSUER") else "token"
     if mode == "jwt":
-        verifier = JwtVerifier(
-            issuer=os.environ.get("OIDC_ISSUER", "").strip(),
-            audience=_split(os.environ.get("OIDC_AUDIENCE")),
-            jwks_url=os.environ.get("OIDC_JWKS_URL") or None,
-            leeway=int(os.environ.get("OIDC_LEEWAY", "30")),
-        )
-        return JwtAuth(
-            verifier,
-            user_claim=os.environ.get("OIDC_USER_CLAIM", "sub"),
-            allowed_clients=_split(os.environ.get("OIDC_ALLOWED_CLIENTS")),
-            agent_header=agent_header,
-        )
+        return _jwt_from_env(agent_header)
+    if mode == "iam":
+        return IamAuth(_iam_from_env(), user_header, agent_header)
+    if mode == "iam+jwt":
+        return IamJwtAuth(_iam_from_env(), _jwt_from_env(agent_header))
     if mode == "token":
         return SharedTokenAuth(os.environ.get("MEMORY_API_TOKEN", ""), user_header, agent_header)
     raise ValueError(f"未知的 MEMORY_AUTH_MODE: {mode}")
