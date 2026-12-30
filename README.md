@@ -141,6 +141,7 @@ python scripts/smoke_test.py --stack mem0-agent-memory --region cn-northwest-1
 | `LB_SCHEME` | `internet-facing` | Agent 在同 VPC 时用 `internal` |
 | `DESIRED_COUNT` / `WORKER_COUNT` | `1` / `1` | API / Worker 任务数 |
 | `MCP_ENABLED` | `true` | 关掉后不提供 `/mcp` |
+| `CREATE_NAT` | `false` | 自建 VPC 时额外建私有子网 + NAT + S3 网关终端节点 + Runtime 安全组, 给 VPC 模式的 AgentCore Runtime 用 (NAT 按小时计费) |
 | `PIP_INDEX_URL` | 华为云 | CodeBuild 构建用的 pip 源 |
 | `EXTRA_PARAMS` | 空 | 其他模板参数, 如 `LLMModel=... BedrockRegion=...` |
 

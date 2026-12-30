@@ -18,6 +18,7 @@
 #   STACK             默认 mem0-agent-memory
 #   VPC_ID / SUBNET_IDS  复用已有 VPC (子网逗号分隔); 都不填则模板自建 VPC
 #   PG_HOST / PG_PORT / PG_DATABASE / DB_SG_ID   VECTOR_STORE=pgvector 时用
+#   CREATE_NAT        true 时 (仅自建 VPC) 额外建私有子网 + NAT, 给 VPC 模式的 AgentCore Runtime; 默认 false
 #   CERTIFICATE_ARN   ACM 证书, 填了才开 HTTPS
 #   LB_SCHEME         internet-facing (默认) | internal
 #   DESIRED_COUNT     API 任务数, 默认 1
@@ -39,6 +40,7 @@ PG_HOST="${PG_HOST:-}"
 PG_PORT="${PG_PORT:-5432}"
 PG_DATABASE="${PG_DATABASE:-mem0}"
 DB_SG_ID="${DB_SG_ID:-}"
+CREATE_NAT="${CREATE_NAT:-false}"
 DESIRED_COUNT="${DESIRED_COUNT:-1}"
 WORKER_COUNT="${WORKER_COUNT:-1}"
 MCP_ENABLED="${MCP_ENABLED:-true}"
@@ -120,6 +122,7 @@ deploy() {  # $1=DesiredCount $2=ImageTag
       PgPort="$PG_PORT" \
       PgDatabase="$PG_DATABASE" \
       DBSecurityGroupId="$DB_SG_ID" \
+      CreateNatGateway="$CREATE_NAT" \
       AllowedCidr="$ALLOWED_CIDR" \
       LoadBalancerScheme="$LB_SCHEME" \
       CertificateArn="$CERTIFICATE_ARN" \

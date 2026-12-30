@@ -99,6 +99,14 @@ Parameters:
     AllowedPattern: "^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$"
     Description: S3 Vectors 索引名。换 embedding 模型或维度时要换新索引名
 
+  CreateNatGateway:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: >
+      自建 VPC 时额外建 2 个私有子网 + NAT 网关 + S3 网关终端节点, 给 VPC 模式的
+      AgentCore Runtime 用 (访问海外 Bedrock、本服务)。NAT 按小时计费。
+
   # ---------- pgvector (仅 VectorStore=pgvector) ----------
   PgHost:
     Type: String
@@ -238,6 +246,7 @@ Conditions:
   UseS3Vectors: !Equals [!Ref VectorStore, s3_vectors]
   UsePgvector: !Equals [!Ref VectorStore, pgvector]
   CreateVpc: !Equals [!Ref VpcId, ""]
+  CreateNat: !And [!Condition CreateVpc, !Equals [!Ref CreateNatGateway, "true"]]
   AddDbIngress: !And [!Condition UsePgvector, !Not [!Equals [!Ref DBSecurityGroupId, ""]]]
 
 Resources:
@@ -315,6 +324,92 @@ Resources:
     Properties:
       SubnetId: !Ref PublicSubnetB
       RouteTableId: !Ref PublicRouteTable
+
+  # ---------- (可选) 私有子网 + NAT, 给 VPC 模式的 AgentCore Runtime ----------
+  NatEip:
+    Type: AWS::EC2::EIP
+    Condition: CreateNat
+    DependsOn: IGWAttachment
+    Properties:
+      Domain: vpc
+      Tags: [{Key: Name, Value: !Sub "${AWS::StackName}-nat"}]
+
+  NatGateway:
+    Type: AWS::EC2::NatGateway
+    Condition: CreateNat
+    Properties:
+      AllocationId: !GetAtt NatEip.AllocationId
+      SubnetId: !Ref PublicSubnetA
+      Tags: [{Key: Name, Value: !Sub "${AWS::StackName}-nat"}]
+
+  PrivateSubnetA:
+    Type: AWS::EC2::Subnet
+    Condition: CreateNat
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.98.11.0/24
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      Tags: [{Key: Name, Value: !Sub "${AWS::StackName}-private-a"}]
+
+  PrivateSubnetB:
+    Type: AWS::EC2::Subnet
+    Condition: CreateNat
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.98.12.0/24
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      Tags: [{Key: Name, Value: !Sub "${AWS::StackName}-private-b"}]
+
+  PrivateRouteTable:
+    Type: AWS::EC2::RouteTable
+    Condition: CreateNat
+    Properties:
+      VpcId: !Ref Vpc
+      Tags: [{Key: Name, Value: !Sub "${AWS::StackName}-private-rt"}]
+
+  PrivateDefaultRoute:
+    Type: AWS::EC2::Route
+    Condition: CreateNat
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref NatGateway
+
+  PrivateSubnetARoute:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Condition: CreateNat
+    Properties:
+      SubnetId: !Ref PrivateSubnetA
+      RouteTableId: !Ref PrivateRouteTable
+
+  PrivateSubnetBRoute:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Condition: CreateNat
+    Properties:
+      SubnetId: !Ref PrivateSubnetB
+      RouteTableId: !Ref PrivateRouteTable
+
+  # Runtime 拉代码包 / 镜像走 S3 网关终端节点, 不经 NAT (免费)
+  S3GatewayEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: CreateNat
+    Properties:
+      VpcId: !Ref Vpc
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.s3"
+      VpcEndpointType: Gateway
+      RouteTableIds: [!Ref PrivateRouteTable, !Ref PublicRouteTable]
+
+  # VPC 模式的 AgentCore Runtime 用这个安全组 (只出不进)
+  RuntimeSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Condition: CreateNat
+    Properties:
+      GroupDescription: !Sub "${AWS::StackName} AgentCore Runtime (VPC mode)"
+      VpcId: !Ref Vpc
+      SecurityGroupEgress:
+        - IpProtocol: "-1"
+          CidrIp: 0.0.0.0/0
+          Description: Bedrock, memory API, S3
 
   # 自建 VPC 时让 ALB / 服务等路由就绪 (条件资源不能直接写进 DependsOn)
   NetworkReady:
@@ -504,6 +599,17 @@ Resources:
           FromPort: !If [UseHttps, 443, 80]
           ToPort: !If [UseHttps, 443, 80]
           CidrIp: !Ref AllowedCidr
+
+  AlbIngressFromNat:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: CreateNat
+    Properties:
+      GroupId: !Ref AlbSecurityGroup
+      IpProtocol: tcp
+      FromPort: !If [UseHttps, 443, 80]
+      ToPort: !If [UseHttps, 443, 80]
+      CidrIp: !Sub "${NatEip.PublicIp}/32"
+      Description: VPC-mode AgentCore Runtime via NAT
 
   TaskSecurityGroup:
     Type: AWS::EC2::SecurityGroup
@@ -899,6 +1005,17 @@ Resources:
           SecurityGroups: [!Ref TaskSecurityGroup]
 
 Outputs:
+  PrivateSubnetIds:
+    Condition: CreateNat
+    Value: !Join [",", [!Ref PrivateSubnetA, !Ref PrivateSubnetB]]
+    Description: VPC 模式 AgentCore Runtime 用的子网 (SUBNET_IDS)
+  RuntimeSecurityGroupId:
+    Condition: CreateNat
+    Value: !Ref RuntimeSecurityGroup
+    Description: VPC 模式 AgentCore Runtime 用的安全组 (SECURITY_GROUP_IDS)
+  NatPublicIp:
+    Condition: CreateNat
+    Value: !Ref NatEip
   VpcId:
     Value: !If [CreateVpc, !Ref Vpc, !Ref VpcId]
   ApiUrl:

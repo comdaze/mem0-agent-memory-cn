@@ -46,9 +46,23 @@ bash examples/agentcore_runtime/deploy.sh
 | 方式 | 做法 | 适用 |
 |------|------|------|
 | `PUBLIC` 模式 | 记忆服务 ALB 要对 Runtime 的出口开放; 出口 IP 不固定, 只能放开 `0.0.0.0/0`, 安全靠 JWT, 并应开 HTTPS | 测试 |
-| `VPC` 模式 (推荐) | Runtime 放在私有子网 (有 NAT, 用来访问海外 Bedrock 和 S3), 记忆服务用 `LB_SCHEME=internal`, 安全组只放行 Runtime 的安全组 | 生产 |
+| `VPC` 模式 (推荐) | Runtime 放在私有子网, 经 NAT 访问海外 Bedrock 和记忆服务 (ALB 只放行 NAT 的公网 IP), 经 S3 网关终端节点拉代码包 | 生产 |
 
-本次实测用的是 `PUBLIC` 模式, 测试期间临时放开了记忆服务 ALB 的 80 端口, 测完已关闭。
+两种模式都已实测 5/5 通过。`PUBLIC` 模式测试期间临时放开了记忆服务 ALB 的 80 端口, 测完已关闭; 推荐用 `VPC` 模式:
+
+```bash
+# 1. 记忆服务加 NAT (仅自建 VPC 时): 新建 2 个私有子网 + NAT + S3 网关终端节点 + Runtime 安全组,
+#    并把 NAT 的公网 IP 加进记忆服务 ALB 的白名单
+CREATE_NAT=true <其余参数同首次部署> bash infrastructure/deploy_memory_service.sh
+
+# 2. 读出私有子网和安全组, 用 VPC 模式部署 Agent
+OUT() { aws --region cn-northwest-1 cloudformation describe-stacks --stack-name mem0-agent-memory \
+  --query "Stacks[0].Outputs[?OutputKey=='$1'].OutputValue" --output text; }
+NETWORK_MODE=VPC SUBNET_IDS=$(OUT PrivateSubnetIds) SECURITY_GROUP_IDS=$(OUT RuntimeSecurityGroupId) \
+  bash examples/agentcore_runtime/deploy.sh
+```
+
+NAT 网关按小时计费, 外加流量费。
 
 ## 调用
 
