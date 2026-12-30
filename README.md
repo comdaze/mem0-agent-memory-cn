@@ -129,7 +129,8 @@ python scripts/smoke_test.py --stack mem0-agent-memory --region cn-northwest-1
 | `ALLOWED_CIDR` | 必填 | 允许访问 ALB 的网段 |
 | `STACK` | `mem0-agent-memory` | 栈名, 也是所有资源名的前缀 |
 | `VPC_ID` / `SUBNET_IDS` | 空 (自建 VPC) | 复用已有 VPC |
-| `LLM_PROVIDER` / `EMBEDDER_PROVIDER` | `deepseek` / `qwen` | 也可 `zhipu` / `openai_compatible` / `bedrock` |
+| `LLM_PROVIDER` / `EMBEDDER_PROVIDER` | `deepseek` / `qwen` | 也可 `zhipu` / `siliconflow` / `openai_compatible` / `bedrock`, 见"模型适配" |
+| `LLM_KEY_PARAM` / `EMB_KEY_PARAM` / `BEDROCK_KEY_PARAM` | `mem0-agent-memory-*-key` | 存模型 key 的 SSM 参数名 |
 | `VECTOR_STORE` | `s3_vectors` | `pgvector` 时还要 `PG_HOST` (以及可选 `PG_PORT` / `PG_DATABASE` / `DB_SG_ID`), 密码放 SSM `mem0-agent-memory-db-password` |
 | `AUTH_MODE` | `jwt` | `token` 为共享密钥模式 |
 | `OIDC_ISSUER` | jwt 必填 | 须与 token 的 `iss` 完全一致; ECS 任务要能访问 |
@@ -203,8 +204,36 @@ Agent 跑在 AgentCore Runtime 上时: Runtime 用 VPC 模式, 记忆服务的 A
 | Provider | 抽取 (LLM) | 向量化 | 说明 |
 |----------|-----------|--------|------|
 | 境内直连 | `deepseek-chat` / `qwen-plus` / `glm-4-plus` | 通义 `text-embedding-v3` (1024) / 智谱 `embedding-3` | 走 mem0 的 `openai` provider + `openai_base_url` |
-| 自建 | vLLM 等 OpenAI 兼容接口 | BGE-M3 等 | `openai_compatible`, 填 `LLMBaseUrl` / `EmbedderBaseUrl` |
+| 硅基流动 | `deepseek-ai/DeepSeek-V3` 等 | `BAAI/bge-m3` (1024) | `siliconflow`, 默认地址 `https://api.siliconflow.cn/v1` |
+| 自建 / IDC / 任意 OpenAI 兼容接口 | vLLM、SGLang、Xinference 等 | BGE-M3、TEI 等 | `openai_compatible`, 必须填 `LLMBaseUrl` / `EmbedderBaseUrl` |
 | Bedrock (跨境) | `deepseek.v3-v1:0` / Claude | `cohere.embed-multilingual-v3` (中文好于 Titan) | Bedrock API key 以 `AWS_BEARER_TOKEN_BEDROCK` 注入, SQS / S3 Vectors 仍用中国区任务角色 |
+
+**用自己的模型 Endpoint 和 key** (抽取和向量化可以各用各的):
+
+```bash
+# 1. key 放进 SSM (自建服务不需要 key 时也要建, 值随便填)
+aws ssm put-parameter --region cn-northwest-1 --type SecureString --name my-llm-key --value '<key>'
+aws ssm put-parameter --region cn-northwest-1 --type SecureString --name my-emb-key --value '<key>'
+
+# 2. 部署时指定 provider、地址、模型、维度和 key 参数名
+LLM_PROVIDER=openai_compatible EMBEDDER_PROVIDER=openai_compatible \
+LLM_KEY_PARAM=my-llm-key EMB_KEY_PARAM=my-emb-key \
+EXTRA_PARAMS="LLMModel=Qwen3-32B LLMBaseUrl=http://10.0.0.5:8000/v1 EmbedderModel=bge-m3 EmbedderBaseUrl=http://10.0.0.6:8080/v1 EmbedderDims=1024" \
+ALLOWED_CIDR=... bash infrastructure/deploy_memory_service.sh
+
+# 硅基流动示例
+LLM_PROVIDER=siliconflow EMBEDDER_PROVIDER=siliconflow LLM_KEY_PARAM=sf-key EMB_KEY_PARAM=sf-key \
+EXTRA_PARAMS="LLMModel=deepseek-ai/DeepSeek-V3 EmbedderModel=BAAI/bge-m3 EmbedderDims=1024" ...
+```
+
+| 注意 | 说明 |
+|------|------|
+| 网络 | ECS 任务要能访问这个地址。IDC 内网地址需要 VPC 通过 VPN / 专线 / TGW 打通, 一般用私有子网 + `VPC_ID` / `SUBNET_IDS` 复用已有 VPC |
+| 接口要求 | `/v1/chat/completions` 支持 `response_format={"type":"json_object"}`; `/v1/embeddings` |
+| `EmbedderDims` | 必须等于模型实际输出维度 (bge-m3 是 1024), 也决定向量索引维度 |
+| `EmbedderSendDimensions` | 是否把维度作为 `dimensions` 参数传给接口。`auto` 时 `openai_compatible` / `siliconflow` 不传 (很多自建服务不认), 其他传 |
+| HTTPS 证书 | 必须是可信证书; 自签名证书的内网服务暂不支持, 请用 HTTP 或可信证书 |
+| 换模型 | 换 embedding 模型或维度时要换新的 `VectorIndexName` |
 
 - mem0 抽取要求模型返回 JSON (`response_format=json_object`), DeepSeek / 通义 / 智谱都支持。
 - mem0 2.2.1 对 Bedrock 上的 DeepSeek 等模型走旧的 InvokeModel, 返回解析不了; `memory/bedrock_converse.py` 让它们改走 Converse API。

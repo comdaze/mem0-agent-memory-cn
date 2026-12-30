@@ -10,14 +10,14 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 #   国内 (OpenAI 兼容): deepseek | qwen | zhipu | openai_compatible
 #   海外:               openai (直连) | bedrock (Amazon Bedrock, 需海外区)
 LLMProvider = Literal[
-    "deepseek", "qwen", "zhipu", "openai_compatible", "openai", "bedrock"
+    "deepseek", "qwen", "zhipu", "siliconflow", "openai_compatible", "openai", "bedrock"
 ]
 
 # 支持的 Embedding Provider:
 #   国内: qwen | zhipu | openai_compatible
 #   海外: openai | bedrock
 EmbedderProvider = Literal[
-    "qwen", "zhipu", "openai_compatible", "openai", "bedrock"
+    "qwen", "zhipu", "siliconflow", "openai_compatible", "openai", "bedrock"
 ]
 
 VectorStoreProvider = Literal["s3_vectors", "pgvector", "opensearch"]
@@ -51,6 +51,8 @@ class Settings(BaseSettings):
     embedder_base_url: str = ""
     embedder_model: str = "amazon.titan-embed-text-v2:0"
     embedder_dims: int = 1024
+    # 是否把 embedder_dims 作为 dimensions 传给接口; None = 按 provider 自动判断
+    embedder_send_dimensions: Optional[bool] = None
 
     # ---------- AWS (数据面: S3 + Aurora + OpenSearch) ----------
     aws_region: str = "cn-northwest-1"

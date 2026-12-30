@@ -166,7 +166,7 @@ Parameters:
   LLMProvider:
     Type: String
     Default: deepseek
-    AllowedValues: [deepseek, qwen, zhipu, openai_compatible, bedrock, openai]
+    AllowedValues: [deepseek, qwen, zhipu, siliconflow, openai_compatible, bedrock, openai]
     Description: 默认境内 DeepSeek; bedrock 为跨境调用海外区 (需合规)
   LLMModel:
     Type: String
@@ -179,7 +179,7 @@ Parameters:
   EmbedderProvider:
     Type: String
     Default: qwen
-    AllowedValues: [qwen, zhipu, openai_compatible, bedrock, openai]
+    AllowedValues: [qwen, zhipu, siliconflow, openai_compatible, bedrock, openai]
     Description: 默认境内通义 text-embedding-v3
   EmbedderModel:
     Type: String
@@ -196,6 +196,12 @@ Parameters:
   EmbedderDims:
     Type: Number
     Default: 1024
+    Description: 向量维度, 必须和所选 embedding 模型的输出维度一致 (也决定 S3 Vectors 索引维度)
+  EmbedderSendDimensions:
+    Type: String
+    Default: auto
+    AllowedValues: [auto, "true", "false"]
+    Description: 是否把 EmbedderDims 作为 dimensions 参数传给向量化接口; auto = openai_compatible / siliconflow 不传, 其他传
 
   DBUser:
     Type: String
@@ -228,6 +234,7 @@ Conditions:
   # 首次建栈 (DesiredCount=0, 镜像还没构建) 时 worker 也不起
   ImageReady: !Not [!Equals [!Ref DesiredCount, 0]]
   UseTokenAuth: !Equals [!Ref AuthMode, token]
+  EmbedderSendDimsAuto: !Equals [!Ref EmbedderSendDimensions, auto]
   UseS3Vectors: !Equals [!Ref VectorStore, s3_vectors]
   UsePgvector: !Equals [!Ref VectorStore, pgvector]
   CreateVpc: !Equals [!Ref VpcId, ""]
@@ -722,6 +729,10 @@ Resources:
             - {Name: EMBEDDER_BASE_URL, Value: !Ref EmbedderBaseUrl}
             - {Name: EMBEDDER_DIMS, Value: !Ref EmbedderDims}
             - {Name: BEDROCK_REGION, Value: !Ref BedrockRegion}
+            - !If
+              - EmbedderSendDimsAuto
+              - !Ref AWS::NoValue
+              - {Name: EMBEDDER_SEND_DIMENSIONS, Value: !Ref EmbedderSendDimensions}
             - {Name: VECTOR_STORE_PROVIDER, Value: !Ref VectorStore}
             - {Name: S3VECTORS_BUCKET, Value: !If [UseS3Vectors, !Sub "${AWS::StackName}-vectors-${AWS::AccountId}", ""]}
             - {Name: S3VECTORS_INDEX, Value: !Ref VectorIndexName}
@@ -804,6 +815,10 @@ Resources:
             - {Name: EMBEDDER_BASE_URL, Value: !Ref EmbedderBaseUrl}
             - {Name: EMBEDDER_DIMS, Value: !Ref EmbedderDims}
             - {Name: BEDROCK_REGION, Value: !Ref BedrockRegion}
+            - !If
+              - EmbedderSendDimsAuto
+              - !Ref AWS::NoValue
+              - {Name: EMBEDDER_SEND_DIMENSIONS, Value: !Ref EmbedderSendDimensions}
             - {Name: VECTOR_STORE_PROVIDER, Value: !Ref VectorStore}
             - {Name: S3VECTORS_BUCKET, Value: !If [UseS3Vectors, !Sub "${AWS::StackName}-vectors-${AWS::AccountId}", ""]}
             - {Name: S3VECTORS_INDEX, Value: !Ref VectorIndexName}

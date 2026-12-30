@@ -16,16 +16,32 @@ _OPENAI_COMPATIBLE_URLS = {
     "qwen": "https://dashscope.aliyuncs.com/compatible-mode/v1",
     "zhipu": "https://open.bigmodel.cn/api/paas/v4",
     "openai": "https://api.openai.com/v1",
+    "siliconflow": "https://api.siliconflow.cn/v1",
 }
 
 # 走 OpenAI 兼容协议的 Provider (Mem0 用 provider="openai")
 _OPENAI_STYLE_PROVIDERS = {
-    "deepseek", "qwen", "zhipu", "openai_compatible", "openai"
+    "deepseek", "qwen", "zhipu", "siliconflow", "openai_compatible", "openai"
 }
 
 
-def _resolve_base_url(provider: str, configured: str) -> str:
-    return configured or _OPENAI_COMPATIBLE_URLS.get(provider, "")
+def _resolve_base_url(provider: str, configured: str, what: str) -> str:
+    url = configured or _OPENAI_COMPATIBLE_URLS.get(provider, "")
+    if not url:
+        # openai_compatible 没有默认地址; 不能悄悄落到 api.openai.com
+        raise ValueError(f"{what}_PROVIDER={provider} 时必须设置 {what}_BASE_URL (如 http://vllm.internal:8000/v1)")
+    return url
+
+
+def _send_embedding_dims() -> bool:
+    """是否把 EMBEDDER_DIMS 作为 dimensions 参数传给向量化接口。
+
+    OpenAI / 通义 v3 / 智谱 embedding-3 支持; 很多自建服务 (vLLM / TEI 的 BGE-M3 等)
+    不认这个参数会报错。默认: openai_compatible / siliconflow 不传, 其他传。
+    """
+    if settings.embedder_send_dimensions is not None:
+        return settings.embedder_send_dimensions
+    return settings.embedder_provider not in ("openai_compatible", "siliconflow")
 
 
 # --------------------------------------------------------------------------- #
@@ -39,7 +55,7 @@ def build_mem0_llm_config() -> Dict[str, Any]:
             "provider": "openai",
             "config": {
                 "model": settings.llm_model,
-                "openai_base_url": _resolve_base_url(provider, settings.llm_base_url),
+                "openai_base_url": _resolve_base_url(provider, settings.llm_base_url, "LLM"),
                 "api_key": settings.llm_api_key,
                 "temperature": settings.llm_temperature,
                 "max_tokens": settings.llm_max_tokens,
@@ -71,9 +87,10 @@ def build_mem0_embedder_config() -> Dict[str, Any]:
             "provider": "openai",
             "config": {
                 "model": settings.embedder_model,
-                "openai_base_url": _resolve_base_url(provider, settings.embedder_base_url),
+                "openai_base_url": _resolve_base_url(provider, settings.embedder_base_url, "EMBEDDER"),
                 "api_key": settings.embedder_api_key,
-                "embedding_dims": settings.embedder_dims,
+                # None = 不传 dimensions; 向量库的维度仍用 EMBEDDER_DIMS
+                "embedding_dims": settings.embedder_dims if _send_embedding_dims() else None,
             },
         }
 
